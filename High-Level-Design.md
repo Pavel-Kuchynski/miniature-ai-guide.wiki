@@ -19,6 +19,8 @@ There is no indication (in docs or code) of multi-tenant organizations, roles, o
 
 ## 2. Component Breakdown
 
+Individual Lambda functions each have their own page now — see [[Lambdas]] for the full index and links.
+
 *Status legend*: **Planned** = not yet started. **Planned †** = not yet built, but already implicitly depended on by shipped code today (e.g., `lambda_upload` already assumes this piece's existence via an env var or key convention) — a lightweight marker for "higher-priority planned," applied consistently below.
 
 | Component | Status | Purpose |
@@ -26,7 +28,7 @@ There is no indication (in docs or code) of multi-tenant organizations, roles, o
 | Frontend (S3-hosted static site) | Planned | Serves the UI where a user uploads 4 images and requests/downloads a guide. `docs/progect_structure.md` reserves a `frontend/` folder; no code exists yet. |
 | API Gateway + Cognito (upload flow) | Planned | Authenticates the user and exposes the endpoint that fronts the presigned-URL Lambda. |
 | API Gateway + Cognito (generation flow) | Planned | Authenticates the user and exposes the endpoint that fronts the "start job" Lambda. Documented as a *separate* API Gateway + Cognito pairing in `docs/globalIdea.md`, distinct from the upload flow's. |
-| **Lambda: presigned URL (`backend/lambda_upload`)** | **Implemented** | Issues 4 S3 presigned `PUT` URLs per invocation, always exactly 4 regardless of how many file names/content types the caller supplies. See §2.1 for exact behavior. |
+| **Lambda: presigned URL (`backend/lambda_upload`)** | **Implemented** | Issues 4 S3 presigned `PUT` URLs per invocation, always exactly 4 regardless of how many file names/content types the caller supplies. See [[Lambda - Presigned URL]] for exact behavior. |
 | Lambda: start job | Planned | Receives the generation request (referencing the `uploads/<uuid>/` prefix from the upload flow), looks up the UUID in DynamoDB to resolve image URLs, validates all 4 images are present in S3, and starts a Step Functions execution (see §3.2, §4). |
 | Lambda: periodic cleanup (S3 lifecycle backstop) | Planned | Runs on an EventBridge schedule to catch any `uploads/` objects the S3 Lifecycle rule misses (clock skew, rule misconfiguration, objects written just before a rule change). Backstop only — the primary expiry mechanism is the S3 Lifecycle policy itself (see §4). |
 | **DynamoDB — jobs/correlation table** | Planned † | Single table keyed by upload UUID, storing the list of uploaded image URLs and the generation job status. Written by the upload flow right after the 4 images are uploaded; read by the "start job" Lambda to resolve `uuid → image URLs`; also updated by the generation pipeline with final status/PDF location. No longer polled by the frontend directly (see §3.2) — extended to also track the active WebSocket connection ID per job/user so the backend knows where to push the completion notification (see the WebSocket API row below). Decided approach for correlating "these 4 uploaded images" with "this generation job" (see §4, §5). |
@@ -41,18 +43,9 @@ There is no indication (in docs or code) of multi-tenant organizations, roles, o
 | S3 — PDF output bucket | Planned | A **separate** bucket (distinct from the uploads bucket) that stores generated PDFs. Never made public; the backend hands the frontend a presigned GET URL so the user can download the PDF directly from S3. Subject to its own S3 Lifecycle policy expiring objects after **5 days** — a separate bucket/policy from the uploads bucket's 24-hour expiry (see §4, §5). |
 | Infra-as-code (AWS CDK) | Planned | `docs/progect_structure.md` reserves the folder; **decided**: AWS CDK (TypeScript or Python), not Terraform — see §4. |
 
-### 2.1 What `lambda_upload` actually does today
+### 2.1 Lambda functions
 
-This is the one piece of ground truth in the system, so it's worth being precise:
-
-- Entry point: `handler.lambda_handler`.
-- Required env var `UPLOAD_BUCKET_NAME` — if missing, returns HTTP 500 (`"Server misconfiguration: UPLOAD_BUCKET_NAME is not set."`).
-- Optional env var `UPLOAD_URL_EXPIRES_SECONDS`, default `900` (15 minutes).
-- **Always generates exactly 4 upload items per invocation.** `fileNames`/`contentTypes` (or singular `fileName`/`contentType`) can come from query-string params or JSON body; body values take precedence over query values when both are present. Missing entries fall back to `file_N.bin` for names and either the first supplied content type or `application/octet-stream` for types.
-- **Single UUID prefix per invocation**: a fresh `uuid.uuid4()` is generated every call, and all 4 objects are keyed as `uploads/<uuid>/<safeFileName>` — this is what groups a user's 4 reference images together for the (not-yet-built) generation flow to consume. (S3 has no real folders, only key prefixes — this doc uses "prefix" throughout for the `uploads/<uuid>/` concept; the one exception is the Lambda's actual JSON response field, which is literally named `folder` — see below.)
-- File names are sanitized with `os.path.basename()` before being used as S3 keys (prevents path traversal via `../`).
-- Returns bucket name, the UUID under the response field named `folder` (an S3 key prefix, not a real folder), the `prefix` string itself, the 4 `{uploadUrl, key, fileName, contentType}` items, and the expiry, as JSON, with permissive CORS headers (`Access-Control-Allow-Origin: *`).
-- Uses `s3_client.generate_presigned_url(ClientMethod="put_object", ...)` — no IAM policy conditions (e.g., `s3:x-amz-content-sha256`, max content-length) are enforced beyond what's baked into the presigned URL itself.
+Each Lambda function (implemented or planned) now has its own page, indexed at [[Lambdas]]. In particular, exact implementation behavior for `lambda_upload` — env vars, request/response shape, sanitization, IAM notes — has moved to [[Lambda - Presigned URL]] rather than being duplicated here. This section stays at the architecture level; see the linked pages for implementation-level detail.
 
 ## 3. Data Flow
 
@@ -65,11 +58,8 @@ User (frontend)
 API Gateway [planned]
    │  2. invoke
    ▼
-Lambda: presigned URL  ← IMPLEMENTED
+Lambda: presigned URL  ← IMPLEMENTED (see Lambda - Presigned URL page)
    │  3. generate 4 presigned PUT URLs under uploads/<uuid>/
-   ▼
-Response to frontend: { bucket, folder, prefix, uploadItems[4], expiresIn }
-   │
    ▼
 Frontend performs 4 direct HTTPS PUTs to S3 using the presigned URLs
    │
@@ -80,7 +70,7 @@ S3 uploads bucket: uploads/<uuid>/file_1..4  [bucket/IaC planned]
 Frontend writes { uuid, imageUrls[4], jobStatus: "uploaded" } to DynamoDB  [planned]
 ```
 
-Today, without API Gateway/Cognito in front of it, `lambda_upload` can be invoked directly (e.g., via Lambda console/CLI or a temporary Function URL) — there is no authentication layer yet. This is not a live security risk today because **the code is not deployed** — there is no running endpoint for anyone to invoke. It becomes a required item, not just a nice-to-have, before any deployment: Cognito + API Gateway (or equivalent auth) must be in front of this Lambda before it is ever exposed off a trusted local/dev context (see §5).
+See [[Lambda - Presigned URL]] for this Lambda's exact request/response shape, env vars, no-auth risk posture, and security trade-offs — this page stays at the architecture level.
 
 The DynamoDB write is decided as the mechanism for correlating the upload UUID with its 4 image URLs, so the generation flow (§3.2) can resolve "this UUID" → "these images" without the frontend having to re-derive or re-pass raw S3 keys.
 
@@ -154,8 +144,8 @@ Two intentionally different error-delivery paths exist for two different failure
 
 These are the points an AWS architect should weigh as each planned piece gets built:
 
-- **Presigned URL security/expiry**: 900s (15 min) default is reasonable for a 4-image upload from a browser, but there's currently no server-side enforcement of file size or content-type at the S3 policy level beyond the `ContentType` param baked into the presigned URL — a malicious client could still PUT an oversized or mismatched-type object. Consider adding `Content-Length` limits via presigned POST (instead of PUT) or S3 bucket policies/conditions if abuse becomes a concern.
-- **No auth on the upload Lambda — not a live risk today, but required before deployment**: the code is not deployed, so there is currently no reachable endpoint for anyone to exploit. Once Cognito + API Gateway (or equivalent) are wired in and this is deployed anywhere beyond a trusted local/dev context, auth becomes a hard blocker — otherwise anyone who can invoke the function can mint presigned URLs into the uploads bucket for free, i.e., an open write proxy. Treat "add Cognito auth" as a pre-deployment gate, not a backlog item.
+- **Presigned URL security/expiry** (see [[Lambda - Presigned URL]] for full detail): 900s (15 min) default is reasonable for a 4-image upload from a browser, but there's currently no server-side enforcement of file size or content-type at the S3 policy level beyond the `ContentType` param baked into the presigned URL — a malicious client could still PUT an oversized or mismatched-type object. Consider adding `Content-Length` limits via presigned POST (instead of PUT) or S3 bucket policies/conditions if abuse becomes a concern.
+- **No auth on the upload Lambda — not a live risk today, but required before deployment** (see [[Lambda - Presigned URL]]): the code is not deployed, so there is currently no reachable endpoint for anyone to exploit. Once Cognito + API Gateway (or equivalent) are wired in and this is deployed anywhere beyond a trusted local/dev context, auth becomes a hard blocker — otherwise anyone who can invoke the function can mint presigned URLs into the uploads bucket for free, i.e., an open write proxy. Treat "add Cognito auth" as a pre-deployment gate, not a backlog item.
 - **DynamoDB as the upload↔job correlation/state store (decided, see §2's jobs/correlation table row)**: a single table, keyed by upload UUID, stores the 4 image URLs and the generation job status; it's written once by the upload flow and then read/updated throughout the generation flow (lookup on job start, status updates from Step Functions/PDF Lambda, connection lookup for the WebSocket push). Trade-offs to carry into the CDK implementation:
   - *Single-table design*: one item per UUID with attributes for `imageUrls`, `status`, `connectionId`, and eventually `pdfUrl`/`pdfKey` is sufficient at this scale — no need for a multi-entity single-table pattern (GSIs, composite sort keys) given the 1:1 UUID→job relationship. Keep it simple until there's a reason (e.g., job history per user) to add access patterns.
   - *TTL for cleanup*: add a DynamoDB TTL attribute (e.g., 24–48 hours after creation) so stale job records are auto-purged in step with the S3 lifecycle expiry below, rather than growing the table unbounded. The same TTL/cleanup posture should also cover stale `connectionId` values (see the WebSocket bullet below) so a dead connection doesn't linger indefinitely.
@@ -196,5 +186,6 @@ These are the points an AWS architect should weigh as each planned piece gets bu
 ## 6. Related Pages
 
 - [[Home]] — project overview and current status
+- [[Lambdas]] — Lambda function index (per-Lambda implementation pages)
 - *Architecture* — planned page, not yet created; this High-Level-Design page currently serves as the detailed design doc in its place.
-- *Backend* — planned page, not yet created; will hold per-module docs starting with `lambda_upload` once written.
+- *Backend* — planned page, not yet created; will hold per-module docs for non-Lambda backend pieces once written.
