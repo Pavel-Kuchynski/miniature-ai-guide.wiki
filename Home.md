@@ -66,4 +66,4 @@ The repo is early-stage: only the upload-URL Lambda (`backend/lambda_upload`) is
 
 - [[High Level Design]] — detailed architecture: components, data flow, design trade-offs, and open risks
 - [[Lambdas]] — Lambda function index, one page per Lambda (implemented and planned)
-- [[Backend]] — per-module docs for non-Lambda backend pieces (to be added)
+- *Backend* — planned page, not yet created; will hold per-module docs for non-Lambda backend pieces once written.
