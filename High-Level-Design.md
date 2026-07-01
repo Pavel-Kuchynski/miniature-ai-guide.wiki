@@ -24,11 +24,12 @@ There is no indication (in docs or code) of multi-tenant organizations, roles, o
 | API Gateway + Cognito (generation flow) | Planned | Authenticates the user and exposes the endpoint that fronts the "start job" Lambda. Documented as a *separate* API Gateway + Cognito pairing in `docs/globalIdea.md`, distinct from the upload flow's. |
 | **Lambda: presigned URL (`backend/lambda_upload`)** | **Implemented** | Issues 4 S3 presigned `PUT` URLs per invocation, always exactly 4 regardless of how many file names/content types the caller supplies. See §2.1 for exact behavior. |
 | Lambda: start job | Planned | Receives the generation request (referencing the `uploads/<uuid>/` prefix from the upload flow), looks up the UUID in DynamoDB to resolve image URLs, validates all 4 images are present in S3, and starts a Step Functions execution. |
-| **DynamoDB — jobs/correlation table** | Planned | Single table keyed by upload UUID, storing the list of uploaded image URLs and the generation job status. Written by the upload flow right after the 4 images are uploaded; read by the "start job" Lambda to resolve `uuid → image URLs`; also polled by the frontend to check job status and retrieve the PDF location once ready. Decided approach for correlating "these 4 uploaded images" with "this generation job" (see §5). |
-| Step Functions workflow | Planned | Orchestrates the generation pipeline: invoke Bedrock, validate the JSON result, then invoke the PDF Lambda. Applies a retry policy (up to 3 retries with exponential backoff) around the Bedrock/JSON-validation steps before surfacing a failure to the frontend. `docs/globalIdea.md` draws Bedrock and "Validate JSON" as parallel-looking branches that both feed into PDF generation — the exact state machine (Task/Choice/Retry/Catch states) is not yet designed, but the retry policy is decided. |
+| **DynamoDB — jobs/correlation table** | Planned | Single table keyed by upload UUID, storing the list of uploaded image URLs and the generation job status. Written by the upload flow right after the 4 images are uploaded; read by the "start job" Lambda to resolve `uuid → image URLs`; also updated by the generation pipeline with final status/PDF location. No longer polled by the frontend directly (see §3.2) — extended to also track the active WebSocket connection ID per job/user so the backend knows where to push the completion notification (see the WebSocket API row below). Decided approach for correlating "these 4 uploaded images" with "this generation job" (see §5). |
+| **API Gateway WebSocket API (result delivery)** | Planned | Pushes the PDF-ready notification (or failure) to the frontend once the generation pipeline finishes, replacing REST polling for job status. Fronted by a Cognito-authenticated `$connect` route (via a Lambda authorizer validating the Cognito token) so only authenticated users can open a connection. Requires a connection-management mechanism — this reuses/extends the jobs/correlation DynamoDB table above with a `connectionId` (and reverse lookup by `jobId`/`uuid`) so the PDF Lambda / Step Functions completion step knows which open connection to push to; a `$disconnect` route cleans up stale connection records. See §4 for trade-offs and §5 for the fallback question this raises. |
+| Step Functions workflow | Planned | Orchestrates the generation pipeline: invoke Bedrock, validate the JSON result, then invoke the PDF Lambda. Applies a retry policy (up to 3 retries with exponential backoff) around the Bedrock/JSON-validation steps before surfacing a failure to the frontend via the WebSocket push (see below). `docs/globalIdea.md` draws Bedrock and "Validate JSON" as parallel-looking branches that both feed into PDF generation — the exact state machine (Task/Choice/Retry/Catch states) is not yet designed, but the retry policy is decided. |
 | Bedrock AI | Planned | Multimodal foundation model call(s) that analyze the 4 reference images and produce a structured (JSON) step-by-step painting plan. Specific model choice is not yet decided. |
 | Validate JSON | Planned | A gate that checks Bedrock's output conforms to the schema the PDF Lambda expects, before any PDF is generated. |
-| PDF Lambda | Planned | Renders the validated JSON plan into a PDF painting guide and stores it in the output bucket; updates the DynamoDB job record's status/PDF location. |
+| PDF Lambda | Planned | Renders the validated JSON plan into a PDF painting guide and stores it in the output bucket; updates the DynamoDB job record's status/PDF location; on success, looks up the job's active WebSocket connection ID and pushes the presigned PDF GET URL to the frontend via `apigatewaymanagementapi:PostToConnection`. On pipeline failure (retries exhausted), the same push mechanism (invoked from the Step Functions `Catch` path rather than the PDF Lambda) delivers the error instead. |
 | S3 — uploads bucket | Planned (bucket itself doesn't exist as IaC yet; the Lambda already assumes one via `UPLOAD_BUCKET_NAME`) | Stores the 4 reference images under a per-request UUID prefix: `uploads/<uuid>/<fileName>`. Subject to a 24-hour S3 Lifecycle expiry policy plus a periodic cleanup Lambda backstop (see §4). |
 | S3 — PDF output bucket | Planned | A **separate** bucket (distinct from the uploads bucket) that stores generated PDFs. Never made public; the backend hands the frontend a presigned GET URL so the user can download the PDF directly from S3. |
 | Infra-as-code (AWS CDK) | Planned | `docs/progect_structure.md` reserves the folder; **decided**: AWS CDK (TypeScript or Python), not Terraform — see §4. |
@@ -78,19 +79,34 @@ The DynamoDB write is decided as the mechanism for correlating the upload UUID w
 
 ### 3.2 Generation flow (fully planned, not built)
 
+Two channels are now involved: a REST call to **submit** the job (unchanged, still short-lived/synchronous), and a **WebSocket connection** used purely to **deliver the result**, because the AI generation pipeline routinely runs past the ~30s timeout REST/API Gateway can hold open. Polling DynamoDB via REST for status is removed — the frontend no longer asks "is it done yet?"; the backend tells it.
+
 ```
 User (frontend)
    │  1. authenticate (Cognito) [planned]
-   │  2. submit generation request, passing the uuid [planned]
    ▼
-API Gateway [planned]
+Frontend opens/maintains a WebSocket connection to API Gateway
+WebSocket API, authenticated via Cognito (Lambda authorizer on $connect) [planned]
+   │  — opened right after the generation request is submitted (step 2 below),
+   │    not proactively on page load, since the connection is only needed once
+   │    there is a job to receive a result for
+   ▼
+$connect route handler [planned]
+   │  stores { connectionId, uuid/jobId } in the DynamoDB jobs/correlation
+   │  table (extended with a connectionId attribute) so later steps know
+   │  which connection to push to
+   │
+   │  2. submit generation request via REST, passing the uuid [planned]
+   ▼
+API Gateway (REST) [planned]
    ▼
 Lambda: start job [planned]
    │  3. lookup uuid in DynamoDB → imageUrls[4] [planned]
    │  4. validate: all 4 images present under uploads/<uuid>/ in S3 [planned]
    │       │
-   │       └─▶ if any missing: return error to frontend, prompt re-upload of
-   │           the missing image(s) only — no Step Functions execution started
+   │       └─▶ if any missing: return error to frontend over REST (this check
+   │           is fast/synchronous, well under 30s), prompt re-upload of the
+   │           missing image(s) only — no Step Functions execution started
    ▼
 Step Functions workflow [planned]
    │
@@ -101,21 +117,25 @@ Step Functions workflow [planned]
    │     (Retry: up to 3 attempts, exponential backoff, on validation failure)
    │
    │   If retries are exhausted at either step: job status in DynamoDB is set
-   │   to "failed" and an error is returned to the frontend for user-driven
-   │   corrective action (e.g., re-run generation — uploaded images are still
-   │   valid/reusable since they were never the failure point).
+   │   to "failed", and the backend looks up the job's active connectionId and
+   │   pushes an error message over the WebSocket connection (Catch path) —
+   │   no PDF is generated. User can retrigger generation from the same uuid.
    │
    └─▶ PDF Lambda: render validated JSON → PDF [planned]
    ▼
 S3 — PDF output bucket (separate from uploads bucket): generated PDF [planned]
-   │  5. PDF Lambda updates DynamoDB job status → "complete" + PDF location [planned]
+   │  5. PDF Lambda generates an S3 presigned GET URL, updates DynamoDB job
+   │     status → "complete" + PDF location [planned]
    ▼
-Frontend polls DynamoDB job status by uuid [planned]
+Backend looks up the job's active connectionId in DynamoDB and pushes a
+message over the WebSocket connection containing the presigned PDF GET
+URL (apigatewaymanagementapi:PostToConnection) [planned]
    ▼
-Backend returns an S3 presigned GET URL for the PDF; user downloads directly from S3 [planned]
+Frontend receives the push and lets the user download the PDF directly
+from S3 via the presigned URL [planned]
 ```
 
-No code, state machine definition, or IAM roles exist for this flow yet. The DynamoDB lookup, the pre-generation "all 4 images present" validation, the Step Functions retry policy, and the presigned-GET PDF delivery are now decided design points (see §4, §5) — what remains open is the exact state machine shape (Task/Choice/Retry/Catch states) and the JSON schema Bedrock's output must satisfy.
+No code, state machine definition, or IAM roles exist for this flow yet. The DynamoDB lookup, the pre-generation "all 4 images present" validation, the Step Functions retry policy, the presigned-GET PDF delivery, and the REST-submit/WebSocket-push split are now decided design points (see §4, §5) — what remains open is the exact state machine shape (Task/Choice/Retry/Catch states), the JSON schema Bedrock's output must satisfy, and whether a REST fallback is needed for reconnect scenarios (see §5).
 
 ## 4. Key Design Considerations & Trade-offs
 
@@ -123,16 +143,22 @@ These are the points an AWS architect should weigh as each planned piece gets bu
 
 - **Presigned URL security/expiry**: 900s (15 min) default is reasonable for a 4-image upload from a browser, but there's currently no server-side enforcement of file size or content-type at the S3 policy level beyond the `ContentType` param baked into the presigned URL — a malicious client could still PUT an oversized or mismatched-type object. Consider adding `Content-Length` limits via presigned POST (instead of PUT) or S3 bucket policies/conditions if abuse becomes a concern.
 - **No auth on the upload Lambda — not a live risk today, but required before deployment**: the code is not deployed, so there is currently no reachable endpoint for anyone to exploit. Once Cognito + API Gateway (or equivalent) are wired in and this is deployed anywhere beyond a trusted local/dev context, auth becomes a hard blocker — otherwise anyone who can invoke the function can mint presigned URLs into the uploads bucket for free, i.e., an open write proxy. Treat "add Cognito auth" as a pre-deployment gate, not a backlog item.
-- **DynamoDB as the upload↔job correlation/state store (decided)**: a single table, keyed by upload UUID, stores the 4 image URLs and the generation job status; it's written once by the upload flow and then read/updated throughout the generation flow (lookup on job start, status updates from Step Functions/PDF Lambda, polling reads from the frontend). Trade-offs to carry into the CDK implementation:
-  - *Single-table design*: one item per UUID with attributes for `imageUrls`, `status`, and eventually `pdfUrl`/`pdfKey` is sufficient at this scale — no need for a multi-entity single-table pattern (GSIs, composite sort keys) given the 1:1 UUID→job relationship. Keep it simple until there's a reason (e.g., job history per user) to add access patterns.
-  - *TTL for cleanup*: add a DynamoDB TTL attribute (e.g., 24–48 hours after creation) so stale job records are auto-purged in step with the S3 lifecycle expiry below, rather than growing the table unbounded.
+- **DynamoDB as the upload↔job correlation/state store (decided)**: a single table, keyed by upload UUID, stores the 4 image URLs and the generation job status; it's written once by the upload flow and then read/updated throughout the generation flow (lookup on job start, status updates from Step Functions/PDF Lambda, connection lookup for the WebSocket push). Trade-offs to carry into the CDK implementation:
+  - *Single-table design*: one item per UUID with attributes for `imageUrls`, `status`, `connectionId`, and eventually `pdfUrl`/`pdfKey` is sufficient at this scale — no need for a multi-entity single-table pattern (GSIs, composite sort keys) given the 1:1 UUID→job relationship. Keep it simple until there's a reason (e.g., job history per user) to add access patterns.
+  - *TTL for cleanup*: add a DynamoDB TTL attribute (e.g., 24–48 hours after creation) so stale job records are auto-purged in step with the S3 lifecycle expiry below, rather than growing the table unbounded. The same TTL/cleanup posture should also cover stale `connectionId` values (see the WebSocket bullet below) so a dead connection doesn't linger indefinitely.
   - *Cost*: on-demand capacity mode is the right default for a pet-project-scale, spiky-traffic table — pay-per-request avoids provisioning guesswork and keeps idle cost at zero, which matters given the single-region/cost-driven posture (see below).
+- **WebSocket push for result delivery instead of REST polling (decided)**: since the generation pipeline routinely exceeds the ~30s API Gateway REST/Lambda synchronous timeout, the frontend no longer polls DynamoDB via REST for job status. Instead, it opens an API Gateway WebSocket connection (right after submitting the generation request) and the backend pushes the final result (PDF link on success, error on failure) once Step Functions completes. Trade-offs to weigh:
+  - *Avoids polling overhead and long-held REST connections*: no repeated REST calls burning API Gateway/Lambda invocations while the user waits, and no risk of a client-side polling loop outliving the tab.
+  - *Connection-state management is now a real concern*: the backend must track which `connectionId` maps to which job (stored on the same DynamoDB jobs table), handle `$disconnect` cleanup, and tolerate stale/expired connection IDs (e.g., `PostToConnection` returning `GoneException` when a connection has dropped — that should be treated as a soft failure, not a job failure, since the job itself already succeeded).
+  - *API Gateway WebSocket costs/limits*: billed per connection-minute plus per message, with a default idle timeout (10 minutes) and max connection duration (2 hours) — comfortably within a single generation job's lifetime, but worth confirming against actual Bedrock latency once measured.
+  - *What if the user closes the tab or loses connection before the push arrives*: the WebSocket push is best treated as an optimization/notification, not the only path to the result, since DynamoDB already holds the authoritative job status/PDF location regardless of connection state. See §5 for whether a REST fallback endpoint is needed for this case, or whether best-effort delivery is acceptable for now.
+  - *Cognito auth on the `$connect` route*: WebSocket APIs authenticate once, at connect time, via a Lambda authorizer validating the Cognito token (there's no per-message re-auth). This is a different auth shape than the REST flows' per-request Cognito check, and should be implemented consistently with the same Cognito user pool used elsewhere.
 - **S3 lifecycle policy + cleanup Lambda backstop for uploaded images (decided)**: uploaded reference images are used only to generate one PDF and must not be retained. An S3 Lifecycle rule expires objects under `uploads/` after 24 hours; a periodic cleanup Lambda (e.g., on an EventBridge schedule) acts as a backstop to catch anything the lifecycle rule misses (clock skew, rule misconfiguration, objects written just before a rule change). This also shrinks the blast radius of the no-auth gap above — even an abused endpoint only accumulates junk for at most ~24 hours. Generated PDFs (separate output bucket) are the actual deliverable and are not subject to this aggressive expiry — they're served via presigned GET rather than auto-deleted on the same schedule (retention policy for the output bucket itself is still open, see §5).
 - **Step Functions retry policy for Bedrock/JSON validation (decided)**: use a Step Functions `Retry` block around both the Bedrock invocation and the JSON validation step — 3 retries with exponential backoff — before falling to a `Catch` that marks the DynamoDB job record `failed` and returns an error for the user to act on. Because the uploaded images and their S3 objects/DynamoDB record are untouched by a generation failure, the user (or the frontend automatically) can simply re-trigger generation from the same UUID without re-uploading — no need to design a more elaborate resume-from-checkpoint mechanism.
 - **JSON schema validation as a hard gate**: Validate JSON remains a blocking gate before PDF Lambda runs — never let unvalidated/partial JSON reach PDF rendering. It now sits inside the same retry-with-backoff policy as Bedrock, so a validation failure retries the pipeline (up to 3 times total) before failing the job.
 - **Pre-generation validation of all 4 images (decided)**: the "start job" Lambda checks S3 for the presence of all 4 expected objects under `uploads/<uuid>/` before starting Step Functions at all. This avoids paying for a Bedrock invocation against incomplete input and gives the user a fast, specific error (which image(s) are missing) instead of a generic pipeline failure downstream.
 - **PDF delivery via presigned GET from a separate output bucket (decided)**: PDFs land in a bucket distinct from uploads, which is never made public. The backend returns a presigned GET URL once the DynamoDB job status is `complete`, so delivery reuses the same access pattern (presigned URLs) already established for uploads, rather than introducing CloudFront or email as a second delivery mechanism.
-- **Two separate API Gateway + Cognito pairings**: the diagram shows upload and generation as independent Gateway+Cognito stacks. Worth confirming this is intentional (e.g., different throttling/usage plans per flow) rather than two accidental Cognito user pools that fragment the user identity.
+- **Three API Gateway + Cognito surfaces**: upload (REST), generation submission (REST), and now generation result delivery (WebSocket) are independent Gateway stacks, all expected to authenticate against the same Cognito user pool rather than three fragmented identities. Worth confirming the WebSocket API's Lambda authorizer is wired to the same user pool as the two REST APIs, and that throttling/usage plans are set per-API as appropriate.
 - **Cold starts**: both the presigned-URL Lambda and the future "start job"/PDF Lambdas are on the user-facing request path. Presigned-URL generation is cheap and cold-start-tolerant; the PDF Lambda's cold start matters less since it's invoked from Step Functions asynchronously, not on the user's synchronous request path — good default design if kept that way.
 - **Bedrock cost/latency is the pipeline's critical path**: image-analysis foundation model calls will dominate both cost and generation latency. Whichever model is chosen, budget for per-request cost and set a Step Functions timeout so a hung Bedrock call doesn't leave a job (and its Lambda/Step Functions costs) running indefinitely — this matters more, not less, once a 3-retry exponential-backoff policy is in play, since a persistently throttled call now runs 3x longer before failing.
 - **Observability**: none of the planned Lambdas/Step Functions have logging/tracing conventions defined yet. Recommend standardizing on structured JSON logs to CloudWatch Logs plus X-Ray tracing across API Gateway → Lambda → Step Functions → Bedrock, so a failed generation job can be diagnosed end-to-end.
@@ -143,7 +169,8 @@ These are the points an AWS architect should weigh as each planned piece gets bu
 ## 5. Open Questions & Risks
 
 - **No auth today on the implemented Lambda — not a live risk, since the code is not deployed.** There is no reachable endpoint yet for this to be exploited against. **Residual follow-up**: Cognito + API Gateway auth must be added and verified before this Lambda (or the "start job" Lambda) is deployed anywhere beyond a trusted local/dev context — track this as a pre-deployment checklist item, not an open design question.
-- **Decided: DynamoDB correlates `uuid → uploaded image URLs` and tracks generation job status.** The frontend stores/passes the UUID; the "start job" Lambda queries DynamoDB by UUID to fetch image URLs; the same table is polled by the frontend for job status and PDF availability. On Bedrock/generation failure, the job can be retried from the same UUID since uploaded images remain valid. **Residual follow-up**: exact table schema (attribute names, TTL attribute, GSIs if any) is not yet finalized — to be defined alongside the CDK stack.
+- **Decided: DynamoDB correlates `uuid → uploaded image URLs` and tracks generation job status.** The frontend stores/passes the UUID; the "start job" Lambda queries DynamoDB by UUID to fetch image URLs; the same table also stores the active WebSocket `connectionId` per job so the backend knows where to push the completion notification. On Bedrock/generation failure, the job can be retried from the same UUID since uploaded images remain valid. **Residual follow-up**: exact table schema (attribute names, TTL attribute, GSIs if any) is not yet finalized — to be defined alongside the CDK stack.
+- **Decided: generation result delivery is via WebSocket push, not REST polling.** The frontend submits the generation request via REST (unchanged), then opens a Cognito-authenticated API Gateway WebSocket connection (right after submission) to receive the final PDF link or error once Step Functions completes, instead of polling DynamoDB via REST. **Open question for the owner to confirm**: is a REST fallback endpoint needed for reconnect scenarios (e.g., the user closes the tab or loses connection before the push arrives, then reopens the app) — backed by the same DynamoDB job record, so the WebSocket push remains an optimization/notification rather than the only path to the result? Or is WebSocket delivery acceptable as best-effort for now, with no fallback built until there's evidence users actually hit this case? This page does not decide this either way — flagging it explicitly since it's a structurally significant choice (whether a second delivery path exists at all).
 - **Decided: pre-generation validation that all 4 images were uploaded.** The backend checks S3 for the presence of all 4 expected objects under the UUID prefix before starting Step Functions; if any are missing, it returns an error prompting the frontend to re-upload only the missing image(s).
 - **Decided: Step Functions retry policy for Bedrock/JSON-validation failures.** 3 retries with exponential backoff, then a hard failure surfaced to the frontend for user-driven corrective action (e.g., re-trigger generation from the same UUID).
 - **Decided: uploaded images are for PDF generation only and must not be retained.** An S3 Lifecycle policy expires objects under `uploads/` after 24 hours, backed by a periodic cleanup Lambda as a backstop for anything the lifecycle rule misses. **Residual follow-up**: retention policy for the *generated PDFs* in the output bucket is not yet decided (how long should a user be able to re-download their guide?) — this is separate from the uploads-bucket policy above and still open.
