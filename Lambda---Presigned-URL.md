@@ -38,10 +38,13 @@ Frontend performs 4 direct HTTPS PUTs to S3 using the presigned URLs
 S3 uploads bucket: uploads/<uuid>/file_1..4  [bucket/IaC planned]
    │
    ▼
-Frontend writes { uuid, imageUrls[4], jobStatus: "uploaded" } to DynamoDB  [planned]
+Frontend calls a backend endpoint to confirm the upload is complete  [planned]
+   ▼
+Lambda: upload confirmation (separate Lambda, planned — see below) writes
+{ jobId, imageUrls[4], jobStatus: "UPLOADED" } to DynamoDB  [planned]
 ```
 
-The DynamoDB write is decided as the mechanism for correlating the upload UUID with its 4 image URLs, so the generation flow can resolve "this UUID" → "these images" without the frontend having to re-derive or re-pass raw S3 keys (see [[High Level Design]] §3.2).
+**Resolved**: the DynamoDB write is performed by a Lambda, not directly by the browser — the frontend only triggers it by calling a backend endpoint after all 4 S3 PUTs succeed. **This Lambda (presigned URL) does not perform that write.** The decided owner is a small, dedicated "upload confirmation" Lambda, kept separate so this Lambda stays single-purpose (issuing presigned PUT URLs only). This write is the mechanism for correlating the upload UUID with its 4 image URLs, so the generation flow can resolve "this UUID" → "these images" without the frontend having to re-derive or re-pass raw S3 keys (see [[High Level Design]] §3.2, [[Data Model]] §2.2).
 
 **Terminology note**: the upload-flow UUID *is* the job ID used by the generation flow — there is no separate job-ID minting step. `uuid`, `jobId`, and the S3 key prefix name (`uploads/<uuid>/`) all refer to the exact same value.
 
