@@ -23,14 +23,15 @@ There is no indication (in docs or code) of multi-tenant organizations, roles, o
 | API Gateway + Cognito (upload flow) | Planned | Authenticates the user and exposes the endpoint that fronts the presigned-URL Lambda. |
 | API Gateway + Cognito (generation flow) | Planned | Authenticates the user and exposes the endpoint that fronts the "start job" Lambda. Documented as a *separate* API Gateway + Cognito pairing in `docs/globalIdea.md`, distinct from the upload flow's. |
 | **Lambda: presigned URL (`backend/lambda_upload`)** | **Implemented** | Issues 4 S3 presigned `PUT` URLs per invocation, always exactly 4 regardless of how many file names/content types the caller supplies. See §2.1 for exact behavior. |
-| S3 — uploads bucket | Planned (bucket itself doesn't exist as IaC yet; the Lambda already assumes one via `UPLOAD_BUCKET_NAME`) | Stores the 4 reference images under a per-request UUID prefix: `uploads/<uuid>/<fileName>`. |
-| Lambda: start job | Planned | Receives the generation request (presumably referencing the `uploads/<uuid>/` prefix from the upload flow) and starts a Step Functions execution. |
-| Step Functions workflow | Planned | Orchestrates the generation pipeline: invoke Bedrock, validate the JSON result, then invoke the PDF Lambda. `docs/globalIdea.md` draws Bedrock and "Validate JSON" as parallel-looking branches that both feed into PDF generation — the actual state machine (Task/Choice/Retry/Catch states) is not yet designed. |
+| Lambda: start job | Planned | Receives the generation request (referencing the `uploads/<uuid>/` prefix from the upload flow), looks up the UUID in DynamoDB to resolve image URLs, validates all 4 images are present in S3, and starts a Step Functions execution. |
+| **DynamoDB — jobs/correlation table** | Planned | Single table keyed by upload UUID, storing the list of uploaded image URLs and the generation job status. Written by the upload flow right after the 4 images are uploaded; read by the "start job" Lambda to resolve `uuid → image URLs`; also polled by the frontend to check job status and retrieve the PDF location once ready. Decided approach for correlating "these 4 uploaded images" with "this generation job" (see §5). |
+| Step Functions workflow | Planned | Orchestrates the generation pipeline: invoke Bedrock, validate the JSON result, then invoke the PDF Lambda. Applies a retry policy (up to 3 retries with exponential backoff) around the Bedrock/JSON-validation steps before surfacing a failure to the frontend. `docs/globalIdea.md` draws Bedrock and "Validate JSON" as parallel-looking branches that both feed into PDF generation — the exact state machine (Task/Choice/Retry/Catch states) is not yet designed, but the retry policy is decided. |
 | Bedrock AI | Planned | Multimodal foundation model call(s) that analyze the 4 reference images and produce a structured (JSON) step-by-step painting plan. Specific model choice is not yet decided. |
 | Validate JSON | Planned | A gate that checks Bedrock's output conforms to the schema the PDF Lambda expects, before any PDF is generated. |
-| PDF Lambda | Planned | Renders the validated JSON plan into a PDF painting guide. |
-| S3 — output bucket | Planned | Stores the generated PDF for the user to download. Diagram shows this as a distinct "S3 output" target, implying separation from the uploads bucket. |
-| Infra-as-code (`infra/terraform` or CDK) | Planned | `docs/progect_structure.md` reserves the folder but has not committed to Terraform vs. CDK. |
+| PDF Lambda | Planned | Renders the validated JSON plan into a PDF painting guide and stores it in the output bucket; updates the DynamoDB job record's status/PDF location. |
+| S3 — uploads bucket | Planned (bucket itself doesn't exist as IaC yet; the Lambda already assumes one via `UPLOAD_BUCKET_NAME`) | Stores the 4 reference images under a per-request UUID prefix: `uploads/<uuid>/<fileName>`. Subject to a 24-hour S3 Lifecycle expiry policy plus a periodic cleanup Lambda backstop (see §4). |
+| S3 — PDF output bucket | Planned | A **separate** bucket (distinct from the uploads bucket) that stores generated PDFs. Never made public; the backend hands the frontend a presigned GET URL so the user can download the PDF directly from S3. |
+| Infra-as-code (AWS CDK) | Planned | `docs/progect_structure.md` reserves the folder; **decided**: AWS CDK (TypeScript or Python), not Terraform — see §4. |
 
 ### 2.1 What `lambda_upload` actually does today
 
@@ -66,62 +67,89 @@ Frontend performs 4 direct HTTPS PUTs to S3 using the presigned URLs
    │
    ▼
 S3 uploads bucket: uploads/<uuid>/file_1..4  [bucket/IaC planned]
+   │
+   ▼
+Frontend writes { uuid, imageUrls[4], jobStatus: "uploaded" } to DynamoDB  [planned]
 ```
 
-Today, without API Gateway/Cognito in front of it, `lambda_upload` can be invoked directly (e.g., via Lambda console/CLI or a temporary Function URL) — there is no authentication layer yet, so anyone who can invoke the function gets presigned URLs. This is fine for local development but is a gap to close before any public exposure (see §5).
+Today, without API Gateway/Cognito in front of it, `lambda_upload` can be invoked directly (e.g., via Lambda console/CLI or a temporary Function URL) — there is no authentication layer yet. This is not a live security risk today because **the code is not deployed** — there is no running endpoint for anyone to invoke. It becomes a required item, not just a nice-to-have, before any deployment: Cognito + API Gateway (or equivalent auth) must be in front of this Lambda before it is ever exposed off a trusted local/dev context (see §5).
+
+The DynamoDB write is decided as the mechanism for correlating the upload UUID with its 4 image URLs, so the generation flow (§3.2) can resolve "this UUID" → "these images" without the frontend having to re-derive or re-pass raw S3 keys.
 
 ### 3.2 Generation flow (fully planned, not built)
 
 ```
 User (frontend)
    │  1. authenticate (Cognito) [planned]
-   │  2. submit generation request, referencing uploads/<uuid>/ [planned]
+   │  2. submit generation request, passing the uuid [planned]
    ▼
 API Gateway [planned]
    ▼
 Lambda: start job [planned]
+   │  3. lookup uuid in DynamoDB → imageUrls[4] [planned]
+   │  4. validate: all 4 images present under uploads/<uuid>/ in S3 [planned]
+   │       │
+   │       └─▶ if any missing: return error to frontend, prompt re-upload of
+   │           the missing image(s) only — no Step Functions execution started
    ▼
 Step Functions workflow [planned]
    │
    ├─▶ Bedrock AI: analyze 4 images → structured JSON plan [planned]
+   │     (Retry: up to 3 attempts, exponential backoff, on Bedrock throttling/errors)
    │
    ├─▶ Validate JSON: schema-check the plan before rendering [planned]
+   │     (Retry: up to 3 attempts, exponential backoff, on validation failure)
+   │
+   │   If retries are exhausted at either step: job status in DynamoDB is set
+   │   to "failed" and an error is returned to the frontend for user-driven
+   │   corrective action (e.g., re-run generation — uploaded images are still
+   │   valid/reusable since they were never the failure point).
    │
    └─▶ PDF Lambda: render validated JSON → PDF [planned]
    ▼
-S3 output bucket: generated PDF [planned]
+S3 — PDF output bucket (separate from uploads bucket): generated PDF [planned]
+   │  5. PDF Lambda updates DynamoDB job status → "complete" + PDF location [planned]
    ▼
-User downloads PDF (presumably via another presigned GET URL or CloudFront — not yet decided)
+Frontend polls DynamoDB job status by uuid [planned]
+   ▼
+Backend returns an S3 presigned GET URL for the PDF; user downloads directly from S3 [planned]
 ```
 
-No code, state machine definition, or IAM roles exist for this flow yet. The diagram in `docs/globalIdea.md` implies Bedrock and Validate JSON both precede PDF generation; the exact sequencing (e.g., is validation a retry loop back to Bedrock on schema failure, or a hard failure?) is an open design question — see §5.
+No code, state machine definition, or IAM roles exist for this flow yet. The DynamoDB lookup, the pre-generation "all 4 images present" validation, the Step Functions retry policy, and the presigned-GET PDF delivery are now decided design points (see §4, §5) — what remains open is the exact state machine shape (Task/Choice/Retry/Catch states) and the JSON schema Bedrock's output must satisfy.
 
 ## 4. Key Design Considerations & Trade-offs
 
 These are the points an AWS architect should weigh as each planned piece gets built:
 
 - **Presigned URL security/expiry**: 900s (15 min) default is reasonable for a 4-image upload from a browser, but there's currently no server-side enforcement of file size or content-type at the S3 policy level beyond the `ContentType` param baked into the presigned URL — a malicious client could still PUT an oversized or mismatched-type object. Consider adding `Content-Length` limits via presigned POST (instead of PUT) or S3 bucket policies/conditions if abuse becomes a concern.
-- **No auth on the upload Lambda yet**: until Cognito + API Gateway are wired in, the function is exposed however it's invoked today (console/CLI/Function URL). This must be closed before any public frontend goes live — otherwise anyone can mint presigned URLs into the uploads bucket for free, i.e., an open write proxy.
-- **Step Functions error handling & retries for Bedrock**: Bedrock model invocations can throttle (`ThrottlingException`) or occasionally return malformed output. The state machine should use `Retry` (with backoff) on transient Bedrock errors and `Catch` to route persistent failures to a clear failure state (and ideally notify the user rather than leaving the job silently stuck).
-- **JSON schema validation as a hard gate**: Validate JSON should be a blocking gate before PDF Lambda runs — never let unvalidated/partial JSON reach PDF rendering. Worth deciding now whether a validation failure triggers one automatic re-prompt to Bedrock (self-healing) or fails the job outright; the diagram doesn't specify this today.
-- **S3 lifecycle & cost for uploads vs. output**: reference images (uploads bucket) are only needed for the duration of one generation job — an S3 Lifecycle rule to expire objects after, say, 24–48 hours would control both storage cost and the blast radius of the no-auth gap above. Generated PDFs (output bucket) are the actual deliverable and may warrant a longer retention/Standard-IA or Intelligent-Tiering policy instead of aggressive expiry.
+- **No auth on the upload Lambda — not a live risk today, but required before deployment**: the code is not deployed, so there is currently no reachable endpoint for anyone to exploit. Once Cognito + API Gateway (or equivalent) are wired in and this is deployed anywhere beyond a trusted local/dev context, auth becomes a hard blocker — otherwise anyone who can invoke the function can mint presigned URLs into the uploads bucket for free, i.e., an open write proxy. Treat "add Cognito auth" as a pre-deployment gate, not a backlog item.
+- **DynamoDB as the upload↔job correlation/state store (decided)**: a single table, keyed by upload UUID, stores the 4 image URLs and the generation job status; it's written once by the upload flow and then read/updated throughout the generation flow (lookup on job start, status updates from Step Functions/PDF Lambda, polling reads from the frontend). Trade-offs to carry into the CDK implementation:
+  - *Single-table design*: one item per UUID with attributes for `imageUrls`, `status`, and eventually `pdfUrl`/`pdfKey` is sufficient at this scale — no need for a multi-entity single-table pattern (GSIs, composite sort keys) given the 1:1 UUID→job relationship. Keep it simple until there's a reason (e.g., job history per user) to add access patterns.
+  - *TTL for cleanup*: add a DynamoDB TTL attribute (e.g., 24–48 hours after creation) so stale job records are auto-purged in step with the S3 lifecycle expiry below, rather than growing the table unbounded.
+  - *Cost*: on-demand capacity mode is the right default for a pet-project-scale, spiky-traffic table — pay-per-request avoids provisioning guesswork and keeps idle cost at zero, which matters given the single-region/cost-driven posture (see below).
+- **S3 lifecycle policy + cleanup Lambda backstop for uploaded images (decided)**: uploaded reference images are used only to generate one PDF and must not be retained. An S3 Lifecycle rule expires objects under `uploads/` after 24 hours; a periodic cleanup Lambda (e.g., on an EventBridge schedule) acts as a backstop to catch anything the lifecycle rule misses (clock skew, rule misconfiguration, objects written just before a rule change). This also shrinks the blast radius of the no-auth gap above — even an abused endpoint only accumulates junk for at most ~24 hours. Generated PDFs (separate output bucket) are the actual deliverable and are not subject to this aggressive expiry — they're served via presigned GET rather than auto-deleted on the same schedule (retention policy for the output bucket itself is still open, see §5).
+- **Step Functions retry policy for Bedrock/JSON validation (decided)**: use a Step Functions `Retry` block around both the Bedrock invocation and the JSON validation step — 3 retries with exponential backoff — before falling to a `Catch` that marks the DynamoDB job record `failed` and returns an error for the user to act on. Because the uploaded images and their S3 objects/DynamoDB record are untouched by a generation failure, the user (or the frontend automatically) can simply re-trigger generation from the same UUID without re-uploading — no need to design a more elaborate resume-from-checkpoint mechanism.
+- **JSON schema validation as a hard gate**: Validate JSON remains a blocking gate before PDF Lambda runs — never let unvalidated/partial JSON reach PDF rendering. It now sits inside the same retry-with-backoff policy as Bedrock, so a validation failure retries the pipeline (up to 3 times total) before failing the job.
+- **Pre-generation validation of all 4 images (decided)**: the "start job" Lambda checks S3 for the presence of all 4 expected objects under `uploads/<uuid>/` before starting Step Functions at all. This avoids paying for a Bedrock invocation against incomplete input and gives the user a fast, specific error (which image(s) are missing) instead of a generic pipeline failure downstream.
+- **PDF delivery via presigned GET from a separate output bucket (decided)**: PDFs land in a bucket distinct from uploads, which is never made public. The backend returns a presigned GET URL once the DynamoDB job status is `complete`, so delivery reuses the same access pattern (presigned URLs) already established for uploads, rather than introducing CloudFront or email as a second delivery mechanism.
 - **Two separate API Gateway + Cognito pairings**: the diagram shows upload and generation as independent Gateway+Cognito stacks. Worth confirming this is intentional (e.g., different throttling/usage plans per flow) rather than two accidental Cognito user pools that fragment the user identity.
 - **Cold starts**: both the presigned-URL Lambda and the future "start job"/PDF Lambdas are on the user-facing request path. Presigned-URL generation is cheap and cold-start-tolerant; the PDF Lambda's cold start matters less since it's invoked from Step Functions asynchronously, not on the user's synchronous request path — good default design if kept that way.
-- **Bedrock cost/latency is the pipeline's critical path**: image-analysis foundation model calls will dominate both cost and generation latency. Whichever model is chosen, budget for per-request cost and set a Step Functions timeout so a hung Bedrock call doesn't leave a job (and its Lambda/Step Functions costs) running indefinitely.
+- **Bedrock cost/latency is the pipeline's critical path**: image-analysis foundation model calls will dominate both cost and generation latency. Whichever model is chosen, budget for per-request cost and set a Step Functions timeout so a hung Bedrock call doesn't leave a job (and its Lambda/Step Functions costs) running indefinitely — this matters more, not less, once a 3-retry exponential-backoff policy is in play, since a persistently throttled call now runs 3x longer before failing.
 - **Observability**: none of the planned Lambdas/Step Functions have logging/tracing conventions defined yet. Recommend standardizing on structured JSON logs to CloudWatch Logs plus X-Ray tracing across API Gateway → Lambda → Step Functions → Bedrock, so a failed generation job can be diagnosed end-to-end.
 - **IAM least privilege**: `lambda_upload`'s execution role should be scoped to `s3:PutObject` on `uploads/*` in the specific bucket only (not `s3:*` or bucket-wide) — worth confirming once this is captured in IaC.
-- **Infra-as-code choice is still open**: `docs/progect_structure.md` lists `terraform/ (или cdk)` — this decision (Terraform vs. AWS CDK) should be made before any planned component is built, since retrofitting IaC after manual console setup is more expensive than deciding up front.
+- **Infra-as-code: AWS CDK is the decided choice**: `docs/progect_structure.md` listed `terraform/ (или cdk)` as an open option — this is now resolved in favor of **AWS CDK**, in TypeScript or Python (language not yet pinned, but a single familiar language for reproducible, version-controlled infra either way), over Terraform. Build all planned components (buckets, DynamoDB table, Lambdas, Step Functions, Cognito/API Gateway) as CDK constructs rather than console-first, since retrofitting IaC after manual setup is more expensive than deciding up front.
+- **Single-region by design, not by gap (decided)**: staying single-region is a deliberate, cost-driven decision appropriate for a pet project — not an oversight or a deferred risk. There is no SLA and no real user base yet to justify the added cost/complexity of multi-region DR (cross-region replication, Route 53 failover, etc.). Revisit only if/when there's a real user base and an actual SLA to meet; until then, adding multi-region posture would be over-engineering relative to the project's actual requirements.
 
 ## 5. Open Questions & Risks
 
-- **No auth today** on the implemented Lambda — highest-priority gap if this is ever invoked from anything other than a trusted local/dev context.
-- **How does the generation flow learn which `uploads/<uuid>/` prefix to use?** The upload flow returns a `folder` UUID, but there's no documented mechanism yet (e.g., DB record, or the frontend simply holds the UUID in memory and passes it to the generation request) for correlating "these 4 uploaded images" with "this generation job."
-- **What happens if fewer than 4 meaningful images are uploaded?** The Lambda always returns 4 presigned URLs; if the frontend doesn't actually PUT to all 4, Bedrock's input for the generation flow may be incomplete. No validation of "were all 4 images actually uploaded" exists before generation would start.
-- **Retry/failure semantics for Bedrock and JSON validation** are undecided (see §4) — needs a design decision before Step Functions can be built.
-- **No data retention/compliance requirements have been stated** (e.g., can user-uploaded images be used for anything beyond generating their own guide?) — worth clarifying if this ever handles real user data beyond internal testing.
-- **PDF delivery mechanism** (presigned GET vs. CloudFront vs. emailed link) is not yet decided.
-- **IaC tool choice (Terraform vs. CDK)** is unresolved and blocks reproducible environments for the planned components.
-- **Single-region design** — no multi-region/DR posture has been discussed; for the current early stage this is appropriate (don't over-engineer a not-yet-launched product), but worth revisiting once there's a real user base and an SLA.
+- **No auth today on the implemented Lambda — not a live risk, since the code is not deployed.** There is no reachable endpoint yet for this to be exploited against. **Residual follow-up**: Cognito + API Gateway auth must be added and verified before this Lambda (or the "start job" Lambda) is deployed anywhere beyond a trusted local/dev context — track this as a pre-deployment checklist item, not an open design question.
+- **Decided: DynamoDB correlates `uuid → uploaded image URLs` and tracks generation job status.** The frontend stores/passes the UUID; the "start job" Lambda queries DynamoDB by UUID to fetch image URLs; the same table is polled by the frontend for job status and PDF availability. On Bedrock/generation failure, the job can be retried from the same UUID since uploaded images remain valid. **Residual follow-up**: exact table schema (attribute names, TTL attribute, GSIs if any) is not yet finalized — to be defined alongside the CDK stack.
+- **Decided: pre-generation validation that all 4 images were uploaded.** The backend checks S3 for the presence of all 4 expected objects under the UUID prefix before starting Step Functions; if any are missing, it returns an error prompting the frontend to re-upload only the missing image(s).
+- **Decided: Step Functions retry policy for Bedrock/JSON-validation failures.** 3 retries with exponential backoff, then a hard failure surfaced to the frontend for user-driven corrective action (e.g., re-trigger generation from the same UUID).
+- **Decided: uploaded images are for PDF generation only and must not be retained.** An S3 Lifecycle policy expires objects under `uploads/` after 24 hours, backed by a periodic cleanup Lambda as a backstop for anything the lifecycle rule misses. **Residual follow-up**: retention policy for the *generated PDFs* in the output bucket is not yet decided (how long should a user be able to re-download their guide?) — this is separate from the uploads-bucket policy above and still open.
+- **Decided: PDF delivery via S3 presigned GET URL from a separate output bucket.** The output bucket is never public; the backend hands the frontend a presigned GET URL once the job status is `complete`.
+- **Decided: AWS CDK is the IaC tool**, not Terraform, using TypeScript or Python. **Residual follow-up**: which of TypeScript vs. Python has not been pinned yet — should be decided before the first CDK stack is scaffolded, based on team familiarity.
+- **Decided: single-region, by design, for cost reasons.** This is a deliberate choice for a pet project with no current SLA or real user base, not a deferred gap. Revisit only if/when there's a real user base and an SLA to meet.
 
 ## 6. Related Pages
 
