@@ -65,5 +65,6 @@ The repo is early-stage: only the upload-URL Lambda (`backend/lambda_upload`) is
 ## Pages
 
 - [[High Level Design]] — detailed architecture: components, data flow, design trade-offs, and open risks
+- [[Data Model]] — DynamoDB table schema, access patterns, TTL strategy, and billing mode
 - [[Lambdas]] — Lambda function index, one page per Lambda (implemented and planned)
 - *Backend* — planned page, not yet created; will hold per-module docs for non-Lambda backend pieces once written.
