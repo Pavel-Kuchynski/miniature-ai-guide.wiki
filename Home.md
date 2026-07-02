@@ -25,16 +25,21 @@ API Gateway + Cognito        API Gateway + Cognito
 Lambda: presigned URL        Lambda: start job
          │                             │
          ▼                             ▼
-   S3 (upload images)        Step Functions workflow
-                                         │
-                         ┌───────────────┼───────────────┐
-                         ▼               ▼               ▼
-                    Bedrock AI     Validate JSON     PDF Lambda
-                         │                               │
-                         └───────────────┬───────────────┘
+   S3 (upload images)        Lambda: Bedrock generation
+                                         │  calls Bedrock AI, uploads result
+                                         │  images + JSON to a separate
+                                         │  output bucket under <uuid>/
                                          ▼
-                                      S3 output
+                              S3 (Bedrock generation output)
+                                         │
+                                         ▼
+                              Lambda: PDF generation
+                                         │
+                                         ▼
+                                    S3 (PDF output)
 ```
+
+**Architecture change**: this pipeline previously used a Step Functions workflow to orchestrate a Bedrock AI step, a "Validate JSON" step, and a PDF Lambda step. That orchestration has been removed in favor of the single Bedrock-generation Lambda shown above — see [[High Level Design]] and [[Lambda - Bedrock Generation]] for the current design and open questions.
 
 ## Planned repository structure
 
@@ -60,7 +65,7 @@ miniature-ai-guide/
 
 ## Current status
 
-The repo is early-stage: only the upload-URL Lambda (`backend/lambda_upload`) is implemented. Other pieces (frontend, generation Lambda, Step Functions workflow, PDF Lambda, infra-as-code) do not exist yet.
+The repo is early-stage: only the upload-URL Lambda (`backend/lambda_upload`) is implemented. Other pieces (frontend, start-job Lambda, Bedrock generation Lambda, PDF Lambda, infra-as-code) do not exist yet.
 
 ## Pages
 
