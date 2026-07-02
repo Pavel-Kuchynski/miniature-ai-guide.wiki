@@ -141,6 +141,7 @@ None of the following are resolved by [[High Level Design]] or [[Data Model]] �
 ## Related Pages
 
 - [[Lambda - WebSocket Disconnect]] — the complementary `connectionId`-clearing path (normal close, vs. this page's `GoneException` path)
+- [[Lambda - WebSocket Connect]] — writes the `connectionId` this Lambda later reads
 - [[Lambda - Start Job]] — the pipeline's entry point; a second example of documenting a planned Lambda at design level
 - [[Data Model]] — DynamoDB schema and access patterns this Lambda reads/writes (§2.2, §2.3, §3.6, §4)
 - [[Lambdas]] — Lambda function index

@@ -124,6 +124,7 @@ None of the following are resolved by [[High Level Design]] or [[Data Model]] �
 ## Related Pages
 
 - [[Lambda - Presigned URL]] — the implemented Lambda whose UUID prefix this Lambda consumes; also the reference structure this page mirrors
+- [[Lambda - PDF Generation]] — the pipeline's terminal step, reached via Step Functions after this Lambda starts the execution
 - [[Data Model]] — DynamoDB schema and access patterns this Lambda reads/writes (§2.2, §2.3, §3.2, §3.3)
 - [[Lambdas]] — Lambda function index
 - [[High Level Design]] — full architecture, data flow, and cross-cutting design trade-offs (§2, §3.2, §4)
