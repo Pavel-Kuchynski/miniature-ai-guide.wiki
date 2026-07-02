@@ -11,7 +11,7 @@ Fronted by the generation flow's API Gateway + Cognito pairing (a separate REST 
 3. If validation passes, sets `jobStatus = IN_PROGRESS` on the DynamoDB item and starts a Step Functions execution for the generation pipeline (Bedrock → Validate JSON → PDF Lambda). See [[High Level Design]] §3.2.
 4. If any image is missing, returns an error over REST rather than starting Step Functions — this check is synchronous and fast, well within API Gateway's ~30s timeout, so no Step Functions execution (and no Bedrock cost) is incurred for incomplete input.
 
-This is the first Lambda to read the DynamoDB item written by the (also planned) upload-confirmation Lambda, and the component that hands off from the upload flow into the generation flow's Step Functions pipeline. Consumes the UUID prefix produced by [[Lambda - Presigned URL]] — this Lambda is the first *generation-flow* reader of that prefix (the upload-confirmation Lambda reads it first, at upload time, to populate DynamoDB).
+This is the first Lambda to *read* the DynamoDB item (the upload-confirmation Lambda only writes it); it's also the first generation-flow component to hand off from the upload flow into the Step Functions pipeline. It's likewise the first generation-flow consumer of the UUID/S3 prefix produced by [[Lambda - Presigned URL]] — the upload-confirmation Lambda consumes that prefix first, at upload time, to populate DynamoDB, but that happens during the upload flow, not the generation flow.
 
 ## Expected input / output (design-level — nothing implemented yet)
 
@@ -79,10 +79,21 @@ Frontend
    │  2. submit generation request via REST, passing jobId [planned]
    ▼
 API Gateway (REST, generation flow — separate from upload flow's) [planned]
+   │
+   │  3. frontend opens/maintains a WebSocket connection to API Gateway,
+   │     authenticated via Cognito (Lambda authorizer on $connect) — opened
+   │     right after step 2, for later result delivery only [planned]
+   ▼
+$connect route handler [planned]
+   │  stores { connectionId, uuid/jobId } in the DynamoDB jobs/correlation
+   │  table so later steps know which connection to push to
+   │  (see High Level Design §3.2; may run before or concurrently with
+   │  this Lambda's own steps below — ordering between the two is not
+   │  otherwise specified)
    ▼
 Lambda: Start Job  ← THIS LAMBDA, PLANNED
-   │  3. GetItem on jobs table by jobId → imageUrls[4]        (see Data Model §3.2)
-   │  4. Verify all 4 objects present under uploads/<jobId>/ in S3
+   │  4. GetItem on jobs table by jobId → imageUrls[4]        (see Data Model §3.2)
+   │  5. Verify all 4 objects present under uploads/<jobId>/ in S3
    │       │
    │       ├─▶ if incomplete: return error over REST (fast, synchronous,
    │       │   well under 30s) — no Step Functions execution started
