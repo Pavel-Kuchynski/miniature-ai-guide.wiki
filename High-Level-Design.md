@@ -216,5 +216,6 @@ These are the points an AWS architect should weigh as each planned piece gets bu
 - [[Lambda - Bedrock Generation]] — the new single-Lambda replacement for the former Step Functions generation pipeline
 - [[Lambda - Start Job]] — now triggers the Bedrock generation Lambda directly instead of starting a Step Functions execution
 - [[Lambda - PDF Generation]] — now reads its input from the Bedrock generation Lambda's S3 output instead of Step Functions state input
+- [[S3 Bucket Specification]] — consolidated detail on every S3 bucket referenced in §2/§3/§4 above: purpose, access control, and lifecycle policies
 - *Architecture* — planned page, not yet created; this High-Level-Design page currently serves as the detailed design doc in its place.
 - *Backend* — planned page, not yet created; will hold per-module docs for non-Lambda backend pieces once written.

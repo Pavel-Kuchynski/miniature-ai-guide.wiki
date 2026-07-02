@@ -63,4 +63,5 @@ Lambda: upload confirmation (separate Lambda, planned — see below) writes
 
 - [[Lambdas]] — Lambda function index
 - [[High Level Design]] — full architecture, data flow, and cross-cutting design trade-offs
+- [[S3 Bucket Specification]] — the uploads bucket's full purpose, access control, and lifecycle detail
 - [[Home]] — project overview and current status

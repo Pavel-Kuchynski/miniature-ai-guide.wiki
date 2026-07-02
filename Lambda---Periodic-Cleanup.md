@@ -13,4 +13,5 @@ Runs on an EventBridge schedule to catch any `uploads/` objects the S3 Lifecycle
 - [[Lambda - Presigned URL]] — the implemented Lambda whose uploaded objects this backstop cleans up
 - [[Lambdas]] — Lambda function index
 - [[High Level Design]] — full architecture, data flow, and cross-cutting design trade-offs
+- [[S3 Bucket Specification]] — the uploads bucket's 24h lifecycle policy this Lambda backstops
 - [[Home]] — project overview and current status

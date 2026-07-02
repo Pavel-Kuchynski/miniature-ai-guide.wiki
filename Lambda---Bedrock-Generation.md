@@ -115,4 +115,5 @@ None of the following are resolved by [[High Level Design]] or [[Data Model]] �
 - [[Data Model]] — DynamoDB schema and access patterns this Lambda reads/writes
 - [[Lambdas]] — Lambda function index
 - [[High Level Design]] — full architecture, data flow, and cross-cutting design trade-offs, as updated to remove Step Functions orchestration
+- [[S3 Bucket Specification]] — the generation output bucket's full purpose, access control, and open lifecycle question
 - [[Home]] — project overview and current status

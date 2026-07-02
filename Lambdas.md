@@ -21,3 +21,4 @@ See [[High Level Design]] for how these fit into the overall architecture, data 
 
 - [[Home]] — project overview and current status
 - [[High Level Design]] — detailed architecture: components, data flow, design trade-offs, and open risks
+- [[S3 Bucket Specification]] — all S3 buckets these Lambdas read from/write to: purpose, access control, and lifecycle policies

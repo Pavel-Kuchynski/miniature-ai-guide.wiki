@@ -125,4 +125,5 @@ Justification for this project specifically:
 - [[Lambda - Periodic Cleanup]] — S3-only backstop; explicitly does not touch this table (see §4)
 - [[Lambda - PDF Generation]] — writes `jobStatus = SUCCEEDED`/`FAILED`, `pdfUrl`, `errorMessage`; clears `connectionId` on `GoneException`; now triggered by [[Lambda - Bedrock Generation]]'s S3 output rather than Step Functions state input
 - [[Lambdas]] — Lambda function index
+- [[S3 Bucket Specification]] — the S3 buckets referenced by `imageUrls` and `pdfUrl`
 - [[Home]] — project overview and current status
