@@ -1,9 +1,9 @@
 ## Create new upload uri
-### Name: /upload-urls
-### Method: POST
-### Content-Type: application/json
+- Name: /upload-urls
+- Method: POST
+- Content-Type: application/json
 
-body: 
+- body: 
 ```json
 {
   "fileNames": [
@@ -20,4 +20,5 @@ body:
   ]
 }
 ```
+---
 
