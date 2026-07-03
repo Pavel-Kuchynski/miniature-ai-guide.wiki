@@ -73,4 +73,5 @@ The repo is early-stage: only the upload-URL Lambda (`backend/lambda_upload`) is
 - [[Data Model]] — DynamoDB table schema, access patterns, TTL strategy, and billing mode
 - [[Lambdas]] — Lambda function index, one page per Lambda (implemented and planned)
 - [[S3 Bucket Specification]] — all S3 buckets used in the project: purpose, access control, lifecycle policies, and cross-bucket data flow
+- [[API contract]] — api contract
 - *Backend* — planned page, not yet created; will hold per-module docs for non-Lambda backend pieces once written.
