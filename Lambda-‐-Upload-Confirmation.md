@@ -100,17 +100,31 @@ None of the following are resolved by [[High Level Design]] or [[Data Model]] �
 
 - **Request contract undecided**: whether the frontend sends `imageUrls` explicitly, or this Lambda derives them from the `uploads/<jobId>/` prefix convention (e.g., via `s3:ListBucket`, or by assuming 4 fixed, well-known filenames), is not specified anywhere. This determines whether this Lambda needs S3 read access at all.
 
+**Answer** Lambda will read files in S3 by prefix.
+
 - **Whether this Lambda re-verifies S3 object presence undecided**: [[Lambda - Start Job]] independently re-verifies all 4 objects exist before proceeding (per [[Data Model]] §3.2's "DynamoDB is the index of what should be there, S3 remains the source of truth"). It's not decided whether this Lambda *also* verifies at confirmation time (defense in depth against a frontend that lies about upload success), or trusts the frontend's report entirely and leaves all verification to Start Job.
+
+**Answer** lambda will check that because files can be delet betwee lambda's execution
 
 - **Duplicate/retried confirmation undecided**: if this Lambda is called twice for the same `jobId` (e.g., a frontend retry after a dropped response), whether the second `PutItem` silently overwrites the first, is guarded by a conditional write (`attribute_not_exists(jobId)`), or is treated as an idempotent no-op/success, is not specified. This is the same class of idempotency gap already flagged on [[Lambda - Start Job]] and [[Lambda - Bedrock Generation]].
 
+**Answer** lambda should return the same answer as it is first call.
+
 - **Ordering vs. WebSocket `$connect`**: [[Lambda - Start Job]]'s own Open Questions already flag that the ordering between the `$connect` handler's write (`connectionId`) and Start Job's `GetItem`/`UpdateItem` sequence is unspecified. The same applies one step earlier here — the job item must exist (created by this Lambda) before `$connect`'s `UpdateItem` on `connectionId` can succeed against a real item, but no explicit ordering/race-handling guidance exists yet for "WebSocket connects before Upload Confirmation's `PutItem` lands."
+
+**Answer** webcocket should be opened after this lambda sucess execution. If Start Job lambda will try to store connection id in bynamoDB for nonexist job id it should fail. 
 
 - **API Gateway placement undecided**: whether this Lambda sits behind the same REST API as [[Lambda - Presigned URL]] (both being "upload flow" components per [[High Level Design]] §1/§2) or a separate one is not explicitly confirmed anywhere.
 
+**Answer** spetial api will be created for this lambda in api gateway
+
 - **Auth**: Cognito is planned but not live yet, same pre-deployment-gate caveat as every other planned Lambda in this design.
 
+**Answer** it is not critical now.
+
 - **Observability**: no structured logging/tracing convention defined yet for this Lambda specifically (per [[High Level Design]] §4's general observability recommendation).
+
+**Answer** Use log and cloud watch. use jobId as trace id in logger
 
 ## Related Pages
 
