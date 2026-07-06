@@ -120,12 +120,35 @@ The DynamoDB item this Lambda reads was created earlier by the (also planned, se
 None of the following are resolved by [[High Level Design]] or [[Data Model]] — they're flagged here explicitly rather than presented as decided:
 
 - **Exact request contract undecided**: whether `jobId` arrives as a JSON body field, path parameter, or query-string parameter is not specified anywhere. Should be decided when the generation-flow API Gateway route is designed.
+**Answer** it will POST method. All parameters will be provided in body.
+
 - **Idempotency / re-invocation behavior undecided**: what happens if this Lambda is called twice for the same `jobId` (e.g., a double-click, a client retry) — in particular, if it's already `IN_PROGRESS`. Does it trigger a second, duplicate [[Lambda - Bedrock Generation]] invocation? Return an error? Return the existing job's status? [[High Level Design]] and [[Data Model]] describe re-triggering generation from `FAILED`/`SUCCEEDED` (§2.3 of Data Model) but say nothing about a call arriving while already `IN_PROGRESS`. This should be resolved before implementation — an unguarded double-trigger could mean duplicate Bedrock calls (duplicate cost) and a race on which invocation's result "wins" the DynamoDB update / WebSocket push.
+
+**Answer** Idempotence keys will be implemented later
+
 - **Ordering of the `jobStatus = IN_PROGRESS` update relative to triggering Bedrock Generation undecided**: if the DynamoDB `UpdateItem` succeeds but the subsequent invoke of [[Lambda - Bedrock Generation]] fails, the job record would show `IN_PROGRESS` with no actual generation running — a stuck/ghost state. Whether to update status only after a successful trigger, or to compensate/roll back on failure, is not specified anywhere and needs a decision. This risk is structurally the same one the old Step Functions design had around `StartExecution`, just with a different downstream call.
+
+**Answer** Beadrock lambda will change status to Eroor and send message to websocket lambda. 
+
 - **Invocation mechanism (sync vs. async, or a non-Lambda-invoke trigger) undecided**: whether Start Job calls [[Lambda - Bedrock Generation]] via a synchronous (`RequestResponse`) or asynchronous (`Event`) `lambda:InvokeFunction` call, or via some other event-driven mechanism (e.g., EventBridge), is not specified anywhere. A synchronous invoke would block Start Job's own response on Bedrock Generation at least starting, which may conflict with keeping this Lambda's response fast/synchronous (well under API Gateway's ~30s timeout) — an asynchronous invoke avoids that but has its own failure-visibility trade-offs. This is flagged as a genuinely open question, not a settled design point.
+
+**Answer** Will use async call by SQS. 
+```
+API Gateway -> Start Job Lambda -> SQS -> Beadrock Lambda
+```
+
 - **Validation failure response shape undecided**: the exact HTTP status code, error field names, and whether `missingFiles` (or similar) is included, are illustrative only in this page — not confirmed by any doc.
+
+**Answer** if parameters are invelid this lambda will send error message back in responce
+
 - **Auth — not a live risk today, but required before deployment**: like [[Lambda - Presigned URL]], this Lambda does not exist yet, so there is no reachable endpoint to exploit currently. Once built and fronted by the generation-flow API Gateway + Cognito pairing, Cognito auth is a hard pre-deployment gate — without it, anyone able to invoke this Lambda could start arbitrary (costly) Bedrock-backed Step Functions executions against any `jobId`. Treat "add Cognito auth" as a pre-deployment gate, not a backlog item, consistent with the same posture already established on [[Lambda - Presigned URL]].
+
+**Answer** Cognito will be added later
+
+
 - **Response payload re: a Bedrock Generation invocation identifier undecided**: whether the success response includes any diagnostic identifier for the triggered generation run is not specified — see the Expected input/output section above.
+
+**Answer** trigger Beadrock lambda is SQS responsibility.
 
 ## Related Pages
 
