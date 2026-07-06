@@ -8,59 +8,63 @@ Fronted by the generation flow's API Gateway + Cognito pairing (a separate REST 
 
 1. Looks up the `jobId` (the upload UUID) in the DynamoDB jobs/correlation table to resolve the 4 image locations (`imageUrls`) — see [[Data Model]] §3.2.
 2. Independently validates that all 4 expected objects are actually present under `uploads/<jobId>/` in S3 — the DynamoDB item is the index of *what should be there*, S3 remains the source of truth for *what is actually there* (per [[Data Model]] §3.2).
-3. If validation passes, sets `jobStatus = IN_PROGRESS` on the DynamoDB item and triggers [[Lambda - Bedrock Generation]] to run the generation pipeline. See [[High Level Design]] §3.2.
+3. If validation passes, sets `jobStatus = IN_PROGRESS` on the DynamoDB item and enqueues a message for [[Lambda - Bedrock Generation]] to pick up and run the generation pipeline (see **Architecture change note** and Data flow below).
 4. If any image is missing, returns an error over REST rather than triggering generation — this check is synchronous and fast, well within API Gateway's ~30s timeout, so no Bedrock Generation invocation (and no Bedrock cost) is incurred for incomplete input.
 
 This is the first Lambda to *read* the DynamoDB item (the upload-confirmation Lambda only writes it); it's also the first generation-flow component to hand off from the upload flow into the generation pipeline. It's likewise the first generation-flow consumer of the UUID/S3 prefix produced by [[Lambda - Presigned URL]] — the upload-confirmation Lambda consumes that prefix first, at upload time, to populate DynamoDB, but that happens during the upload flow, not the generation flow.
 
-**Architecture change note**: this Lambda previously started a Step Functions execution for the generation pipeline (Bedrock → Validate JSON → PDF Lambda). Per a project-owner decision, Step Functions orchestration has been removed — the generation pipeline is now a single Lambda ([[Lambda - Bedrock Generation]]) that this Lambda triggers directly. See that page and [[High Level Design]] for the updated pipeline shape.
+**DynamoDB item ownership (confirmed)**: the job's DynamoDB item is created by a separate **upload-confirmation Lambda**, which performs the initial `PutItem` with `jobId`, `imageUrls`, `jobStatus = UPLOADED` once the frontend confirms all 4 S3 PUTs succeeded (see [[Lambda - Presigned URL]]'s Data flow section and [[Data Model]] §3.1). **Start Job does not create this item.** If `GetItem` returns no item for the given `jobId`, that is treated as a genuine error (see Expected input/output and Open questions below), not a case Start Job compensates for by creating the record itself.
+
+**Architecture change note**: this Lambda previously started a Step Functions execution for the generation pipeline (Bedrock → Validate JSON → PDF Lambda). Per a project-owner decision, Step Functions orchestration has been removed — the generation pipeline is now a single Lambda ([[Lambda - Bedrock Generation]]), and Start Job hands off to it **asynchronously via SQS** rather than via a direct `Invoke` call (see **Invocation mechanism**, confirmed below).
 
 ## Expected input / output (design-level — nothing implemented yet)
 
-The exact request/response contract is not pinned down in [[High Level Design]] or [[Data Model]] beyond "the frontend submits the generation request via REST, passing the uuid" (HLD §3.2). The following is a reasonable design-level shape consistent with that description, not a confirmed API contract:
-
-**Request** (illustrative):
+**Request contract (confirmed)**: **POST**, with `jobId` provided in the JSON body:
 ```json
 {
   "jobId": "3fa2...c9"
 }
 ```
-The `jobId` is the same value as the upload UUID / S3 `uploads/<uuid>/` prefix (see [[Data Model]] §2.1's "Naming resolution" — `uuid`, `jobId`, and the S3 prefix name are the exact same string everywhere in the system, no translation step). Whether this arrives as a JSON body field, a path parameter, or a query-string parameter is **not decided** — flagged as an open question below.
+The `jobId` is the same value as the upload UUID / S3 `uploads/<uuid>/` prefix (see [[Data Model]] §2.1's "Naming resolution" — `uuid`, `jobId`, and the S3 prefix name are the exact same string everywhere in the system, no translation step).
 
-**Response on success** (illustrative):
+**Response on success** (illustrative — status code below is a proposed default, not yet confirmed against a real API Gateway integration):
+- **200 OK**
 ```json
 {
   "jobId": "3fa2...c9",
   "jobStatus": "IN_PROGRESS"
 }
 ```
-Since result delivery happens asynchronously over WebSocket (not by the caller polling this endpoint — see [[High Level Design]] §3.2, §4), no execution/invocation identifier is expected to be strictly necessary in the response, but this is not explicitly ruled in or out by existing docs.
+Result delivery happens asynchronously over WebSocket (not by the caller polling this endpoint — see [[High Level Design]] §3.2, §4). **Confirmed**: no Bedrock Generation invocation/diagnostic identifier is included in the response — triggering Bedrock Generation is the SQS message's responsibility, not something this Lambda's response needs to surface.
 
-**Response on validation failure** (illustrative, per HLD §3.2's "if any missing: return error to frontend over REST... prompt re-upload of the missing image(s) only"):
-```json
-{
-  "error": "MissingImages",
-  "message": "2 of 4 images are missing.",
-  "missingFiles": ["file_2.bin", "file_4.bin"]
-}
-```
-The exact error schema (field names, HTTP status code) is not specified anywhere in [[High Level Design]] or [[Data Model]] — this is illustrative only, not a decided contract.
+**Response on validation failure (confirmed: returned synchronously in the HTTP response, not just logged)**. Proposed status codes (naming/shape illustrative, not yet implemented):
 
-**Other expected error cases** (design-level, not confirmed against any implementation since none exists):
-- `jobId` not found in DynamoDB (`GetItem` returns no item) — likely a 404-class response; exact shape undecided.
-- DynamoDB read failure (throttling, transient service error) — likely a 500-class response; retry behavior on the Lambda's side is undecided.
-- Failure to trigger [[Lambda - Bedrock Generation]] (e.g., IAM denial, malformed input, service error on the invoke call) — likely a 500-class response. Whether the Lambda has already flipped `jobStatus` to `IN_PROGRESS` before triggering Bedrock Generation, and what happens to that status if the trigger call then fails, is **not specified anywhere** — see Open Questions below.
-- Re-invocation for a `jobId` that's already `IN_PROGRESS`, `SUCCEEDED`, or `FAILED` — behavior undecided; see Open Questions below.
+| Case | Status | Notes |
+|---|---|---|
+| Missing/malformed `jobId` in body | 400 | e.g. `{ "error": "InvalidRequest", "message": "jobId is required" }` |
+| `jobId` not found in DynamoDB (`GetItem` returns no item) | 404 | Genuine error — see DynamoDB item ownership note above. Not expected in normal flow if upload-confirmation ran correctly. |
+| Job already `IN_PROGRESS` or `SUCCEEDED` | 409 | Lightweight guard against duplicate submits (double-click / accidental retry). This is **not** full idempotency (see Open Questions — idempotency keys are still deferred) — it's a plain status check before proceeding, to avoid trivially spawning duplicate Bedrock runs. |
+| Fewer than 4 objects present under `uploads/<jobId>/` in S3 | 422 | `{ "error": "MissingImages", "message": "...", "missingFiles": [...] }` — exact field names illustrative. |
+| DynamoDB / SQS transient failure | 500 | See **SQS send failure handling** below for the specific compensating-write case. |
+
+**Other expected error cases**:
+- DynamoDB read failure (throttling, transient service error) → 500-class response; no special retry loop inside this Lambda beyond what the AWS SDK does by default (not decided further; not a priority given this path is rare).
+
+## SQS send failure handling (confirmed)
+
+Ordering is:
+1. `UpdateItem` → `jobStatus = IN_PROGRESS`
+2. `SendMessage` to the SQS queue consumed by [[Lambda - Bedrock Generation]], with body `{ "jobId": "..." }`
+
+**If `SendMessage` fails** after the status was already flipped to `IN_PROGRESS`, Start Job performs a **compensating write**: `UpdateItem` → `jobStatus = FAILED`, and returns a 500 to the caller. This avoids a ghost `IN_PROGRESS` record that no downstream Lambda will ever pick up (since Bedrock Generation is only reachable via that SQS message — there's no other component that would otherwise notice and fail the job). This is distinct from failures that happen *after* Bedrock Generation has already picked up the message, which are Bedrock Generation's own responsibility to surface (see [[Lambda - Bedrock Generation]]).
 
 ## Env vars / config (plausible, not confirmed)
-
-No implementation exists, so these are inferred from the Lambda's stated responsibilities and the pattern already established by [[Lambda - Presigned URL]] (which uses `UPLOAD_BUCKET_NAME`), not confirmed values:
 
 | Env var (proposed) | Purpose |
 |---|---|
 | `JOBS_TABLE_NAME` | Name of the DynamoDB jobs/correlation table (`MiniatureGuideJobs`, name indicative — see [[Data Model]] §2). |
 | `UPLOAD_BUCKET_NAME` | S3 bucket to check for the 4 uploaded objects under `uploads/<jobId>/`. Likely the same bucket/env var name used by [[Lambda - Presigned URL]], but not confirmed as shared config. |
-| `BEDROCK_GENERATION_FUNCTION_NAME` | Name/ARN of the [[Lambda - Bedrock Generation]] function to invoke on successful validation. Replaces the earlier `STATE_MACHINE_ARN` env var now that Step Functions orchestration has been removed — see the architecture change note above. |
+| `BEDROCK_GENERATION_QUEUE_URL` | URL of the SQS queue that [[Lambda - Bedrock Generation]] consumes from. **Replaces** the earlier `BEDROCK_GENERATION_FUNCTION_NAME` / `STATE_MACHINE_ARN` env vars now that the hand-off is via SQS rather than a direct `Invoke` or `states:StartExecution` call. |
 
 None of these names are fixed in any doc — they should be pinned in the CDK stack when this Lambda is built (per [[High Level Design]] §4's AWS CDK decision), following whatever naming convention the CDK stack establishes.
 
@@ -68,17 +72,15 @@ None of these names are fixed in any doc — they should be pinned in the CDK st
 
 - **DynamoDB**: `dynamodb:GetItem` and `dynamodb:UpdateItem` scoped to the specific jobs table ARN only — no `Scan`, no wildcard table access. Consistent with [[Data Model]] §3's design rule that every access in this system is a direct key-based operation, never a `Scan`.
 - **S3**: read-only access (`s3:ListBucket` scoped to the `uploads/` prefix, and/or `s3:GetObject`/`s3:HeadObject` on `uploads/*`) on the uploads bucket only — this Lambda only needs to confirm object existence, not read/write object contents. Should not have `s3:PutObject` or any access to the separate PDF output bucket.
-- **Lambda invoke**: `lambda:InvokeFunction` scoped to the specific [[Lambda - Bedrock Generation]] function ARN only — not a wildcard across all functions in the account. Replaces the earlier `states:StartExecution` permission now that Step Functions orchestration has been removed (see the architecture change note above). Whether the invoke is synchronous (`RequestResponse`) or asynchronous (`Event`) is not decided — see Open Questions.
+- **SQS**: `sqs:SendMessage` scoped to the specific Bedrock Generation queue ARN only — not a wildcard across all queues in the account. **Replaces** the earlier `lambda:InvokeFunction` permission now that the hand-off to [[Lambda - Bedrock Generation]] is via SQS rather than a direct invoke.
 - No other AWS API access should be required. As with [[Lambda - Presigned URL]], confirm these scopes once captured in the AWS CDK IaC (per [[High Level Design]] §4) rather than granting broad managed policies.
 
 ## Data flow
 
-This Lambda sits between the upload-confirmation write and the Step Functions execution, per [[High Level Design]] §3.2:
-
 ```
 Frontend
    │  1. authenticate (Cognito) [planned]
-   │  2. submit generation request via REST, passing jobId [planned]
+   │  2. submit generation request via POST, jobId in body [planned]
    ▼
 API Gateway (REST, generation flow — separate from upload flow's) [planned]
    │
@@ -89,71 +91,55 @@ API Gateway (REST, generation flow — separate from upload flow's) [planned]
 $connect route handler [planned]
    │  stores { connectionId, uuid/jobId } in the DynamoDB jobs/correlation
    │  table so later steps know which connection to push to
-   │  (see High Level Design §3.2; may run before or concurrently with
-   │  this Lambda's own steps below — ordering between the two is not
-   │  otherwise specified)
+   │  (ordering relative to this Lambda's own steps below is not otherwise
+   │  specified)
    ▼
 Lambda: Start Job  ← THIS LAMBDA, PLANNED
-   │  4. GetItem on jobs table by jobId → imageUrls[4]        (see Data Model §3.2)
+   │  4. GetItem on jobs table by jobId → imageUrls[4], jobStatus
+   │       │
+   │       ├─▶ no item found                → 404, stop
+   │       ├─▶ jobStatus already IN_PROGRESS
+   │       │   or SUCCEEDED                 → 409, stop
+   │       ▼
    │  5. Verify all 4 objects present under uploads/<jobId>/ in S3
    │       │
-   │       ├─▶ if incomplete: return error over REST (fast, synchronous,
-   │       │   well under 30s) — no Step Functions execution started
+   │       ├─▶ if incomplete: 422 with missingFiles, stop — no DynamoDB
+   │       │   status change, no SQS message sent
+   │       ▼
+   │  6. UpdateItem → jobStatus = IN_PROGRESS
+   │  7. SendMessage(SQS, { jobId }) to Bedrock Generation's queue
    │       │
-   │       └─▶ if complete: UpdateItem → jobStatus = IN_PROGRESS
-   │                         (see Data Model §3.3)
+   │       ├─▶ on SendMessage failure: compensating UpdateItem →
+   │       │   jobStatus = FAILED, return 500
+   │       ▼
+   │  8. Return 200 { jobId, jobStatus: "IN_PROGRESS" }
    ▼
-Lambda: Bedrock Generation — triggered directly [planned]
-   │  (invocation mechanism not decided — see Open Questions; direct
-   │  lambda:InvokeFunction assumed as the most likely candidate,
-   │  replacing the old states:StartExecution call)
+SQS queue (Bedrock Generation's input queue) [planned]
    ▼
-(async — result delivered later over WebSocket, not via this Lambda's response.
- See [[Lambda - Bedrock Generation]] and [[Lambda - PDF Generation]] for the
- rest of the pipeline, which no longer runs inside Step Functions.)
+Lambda: Bedrock Generation — consumes from SQS [planned]
+   │  (see [[Lambda - Bedrock Generation]] for the rest of the pipeline)
+   ▼
+(async — result delivered later over WebSocket, not via this Lambda's response)
 ```
 
 The DynamoDB item this Lambda reads was created earlier by the (also planned, separate) upload-confirmation Lambda, which performs the initial `PutItem` with `jobId`, `imageUrls`, `jobStatus = UPLOADED` right after the frontend confirms all 4 S3 PUTs succeeded (see [[Lambda - Presigned URL]]'s Data flow section and [[Data Model]] §3.1). This Lambda (Start Job) does not perform that initial write — it only reads and then transitions the status forward.
 
 ## Open questions & risks
 
-None of the following are resolved by [[High Level Design]] or [[Data Model]] — they're flagged here explicitly rather than presented as decided:
+- **Idempotency keys**: deferred to a future iteration. The 409-on-`IN_PROGRESS`/`SUCCEEDED` check above is a lightweight guard, not a substitute — it doesn't protect against near-simultaneous concurrent requests (race between the `GetItem` check and the `UpdateItem`), only against a job that's already visibly past `UPLOADED`. Proper idempotency keys are needed to close that race, and are explicitly out of scope for now.
 
-- **Exact request contract undecided**: whether `jobId` arrives as a JSON body field, path parameter, or query-string parameter is not specified anywhere. Should be decided when the generation-flow API Gateway route is designed.
-**Answer** it will POST method. All parameters will be provided in body.
+- **Auth**: Cognito will be added later. Not a live risk today since this Lambda doesn't exist yet, but treat as a pre-deployment gate once built — without it, anyone able to reach the endpoint could start arbitrary (costly) Bedrock-backed runs against any `jobId`.
 
-- **Idempotency / re-invocation behavior undecided**: what happens if this Lambda is called twice for the same `jobId` (e.g., a double-click, a client retry) — in particular, if it's already `IN_PROGRESS`. Does it trigger a second, duplicate [[Lambda - Bedrock Generation]] invocation? Return an error? Return the existing job's status? [[High Level Design]] and [[Data Model]] describe re-triggering generation from `FAILED`/`SUCCEEDED` (§2.3 of Data Model) but say nothing about a call arriving while already `IN_PROGRESS`. This should be resolved before implementation — an unguarded double-trigger could mean duplicate Bedrock calls (duplicate cost) and a race on which invocation's result "wins" the DynamoDB update / WebSocket push.
+- **Retry behavior on DynamoDB throttling/transient errors**: not specifically decided beyond "500-class response" — no in-function retry loop is planned beyond AWS SDK defaults. Low priority given this path is expected to be rare.
 
-**Answer** Idempotence keys will be implemented later
+- **Concurrent `$connect` WebSocket registration vs. Start Job's own writes**: ordering between the `$connect` handler's write (storing `connectionId`) and this Lambda's `GetItem`/`UpdateItem` sequence is still unspecified. Not expected to cause correctness issues given they touch different attributes, but not formally verified.
 
-- **Ordering of the `jobStatus = IN_PROGRESS` update relative to triggering Bedrock Generation undecided**: if the DynamoDB `UpdateItem` succeeds but the subsequent invoke of [[Lambda - Bedrock Generation]] fails, the job record would show `IN_PROGRESS` with no actual generation running — a stuck/ghost state. Whether to update status only after a successful trigger, or to compensate/roll back on failure, is not specified anywhere and needs a decision. This risk is structurally the same one the old Step Functions design had around `StartExecution`, just with a different downstream call.
-
-**Answer** Beadrock lambda will change status to Eroor and send message to websocket lambda. 
-
-- **Invocation mechanism (sync vs. async, or a non-Lambda-invoke trigger) undecided**: whether Start Job calls [[Lambda - Bedrock Generation]] via a synchronous (`RequestResponse`) or asynchronous (`Event`) `lambda:InvokeFunction` call, or via some other event-driven mechanism (e.g., EventBridge), is not specified anywhere. A synchronous invoke would block Start Job's own response on Bedrock Generation at least starting, which may conflict with keeping this Lambda's response fast/synchronous (well under API Gateway's ~30s timeout) — an asynchronous invoke avoids that but has its own failure-visibility trade-offs. This is flagged as a genuinely open question, not a settled design point.
-
-**Answer** Will use async call by SQS. 
-```
-API Gateway -> Start Job Lambda -> SQS -> Beadrock Lambda
-```
-
-- **Validation failure response shape undecided**: the exact HTTP status code, error field names, and whether `missingFiles` (or similar) is included, are illustrative only in this page — not confirmed by any doc.
-
-**Answer** if parameters are invelid this lambda will send error message back in responce
-
-- **Auth — not a live risk today, but required before deployment**: like [[Lambda - Presigned URL]], this Lambda does not exist yet, so there is no reachable endpoint to exploit currently. Once built and fronted by the generation-flow API Gateway + Cognito pairing, Cognito auth is a hard pre-deployment gate — without it, anyone able to invoke this Lambda could start arbitrary (costly) Bedrock-backed Step Functions executions against any `jobId`. Treat "add Cognito auth" as a pre-deployment gate, not a backlog item, consistent with the same posture already established on [[Lambda - Presigned URL]].
-
-**Answer** Cognito will be added later
-
-
-- **Response payload re: a Bedrock Generation invocation identifier undecided**: whether the success response includes any diagnostic identifier for the triggered generation run is not specified — see the Expected input/output section above.
-
-**Answer** trigger Beadrock lambda is SQS responsibility.
+- **Observability**: no structured logging/tracing convention defined yet for this Lambda specifically (per [[High Level Design]] §4's general observability recommendation) — worth deciding what gets logged around each of the 400/404/409/422/500 branches above, and around the SQS compensating-write path in particular, since that's the one path with a real risk of a stuck-looking job if not logged clearly.
 
 ## Related Pages
 
 - [[Lambda - Presigned URL]] — the implemented Lambda whose UUID prefix this Lambda consumes; also the reference structure this page mirrors
-- [[Lambda - Bedrock Generation]] — the next step in the pipeline; this Lambda now triggers it directly in place of starting a Step Functions execution
+- [[Lambda - Bedrock Generation]] — the next step in the pipeline; this Lambda now hands off to it via SQS in place of starting a Step Functions execution or invoking it directly
 - [[Lambda - PDF Generation]] — the pipeline's terminal step, now reached after [[Lambda - Bedrock Generation]] rather than via Step Functions
 - [[Data Model]] — DynamoDB schema and access patterns this Lambda reads/writes (§2.2, §2.3, §3.2, §3.3)
 - [[Lambdas]] — Lambda function index
