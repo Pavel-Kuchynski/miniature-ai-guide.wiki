@@ -5,7 +5,7 @@ This page is the index ("block") of all Lambda functions in **Miniature AI Guide
 | Lambda | Status | Page |
 |---|---|---|
 | Presigned URL (`backend/lambda_upload`) | **Implemented** | [[Lambda - Presigned URL]] |
-| Upload confirmation (DynamoDB `PutItem`) | Planned | [[Lambda upload Confirm]] |
+| Upload confirmation (DynamoDB `PutItem`) | Planned | [[Lambda ‐ Upload Confirmation]] |
 | Start job | Planned | [[Lambda - Start Job]] |
 | Bedrock generation | Planned | [[Lambda - Bedrock Generation]] |
 | Periodic cleanup (S3 lifecycle backstop) | Planned | [[Lambda - Periodic Cleanup]] |
