@@ -1,3 +1,3 @@
-# Lambda upload confirm
+# Lambda ‐ Upload Confirmation
 
 ## Purpuse
