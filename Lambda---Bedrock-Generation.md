@@ -102,7 +102,7 @@ None of the following are resolved by [[High Level Design]] or [[Data Model]] �
 API gateway -> SQS -> Lamda
 ```
 - **Bedrock model choice undecided**: no specific foundation model (or model family) is named anywhere in [[High Level Design]], [[Data Model]], `docs/globalIdea.md`, or `docs/progect_structure.md`. This determines input/output shape, cost, and latency — a decision needed before implementation.
-**Anser** Curent colution is GPT family. It should return colored pictures and json
+[X] **Anser** Curent colution is GPT family. It should return colored pictures and json
 - **Retry/error handling on Bedrock throttling or malformed output undecided**: the old Step Functions design had an explicit `Retry` block (3 attempts, exponential backoff) around the Bedrock call. With Step Functions removed, this Lambda must own retry logic itself (e.g., an in-function retry loop, or Lambda's own asynchronous-invocation retry behavior) — or accept single-attempt semantics. Neither is decided; this is a meaningful regression risk if not deliberately addressed, since a transient Bedrock throttle could now fail a job outright where it previously would have retried.
 **Anser** 3 attempts with 15 seconds delay.
 - **JSON validation ownership undecided**: the old pipeline had a dedicated "Validate JSON" state between Bedrock and PDF generation. It's unclear whether this Lambda now performs that validation inline before writing to the output bucket, whether [[Lambda - PDF Generation]] validates on read instead, or whether validation is dropped entirely. Given the JSON schema itself was already undecided pre-change (per [[High Level Design]] §3.2), this is a compounding open question, not a new one — but it now also needs an *owner*, not just a *schema*.
