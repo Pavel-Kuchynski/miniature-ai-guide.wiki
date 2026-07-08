@@ -68,14 +68,8 @@ This api will update job status and save record in database with status `UPLOADE
 - responce
 ```json
 {
-  "statusCode": 201,
-  "headers": {
-    "Content-Type": "application/json"
-  },
-  "body": {
-    "jobId": "2df8fd91-70d0-4ed2-b542-406806e9d3f2",
-    "jobStatus": "UPLOADED"
-  }
+  "jobId": "2df8fd91-70d0-4ed2-b542-406806e9d3f2",
+  "jobStatus": "UPLOADED"
 }
 ```
 
