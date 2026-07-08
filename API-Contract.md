@@ -20,7 +20,6 @@
   ]
 }
 ```
----
 - responce
 ```json
 {
@@ -53,3 +52,31 @@
 }
 ```
 ---
+## create job status.
+This api will update job status and save record in database with status `UPLOADED`
+
+- Name: /jobs
+- Method: PUT
+- Content-Type: application/json
+
+- body:
+```json
+{
+  "jobId": "3fa85f64-5717-4562-b3fc-2c963f66afa6"
+}
+```
+- responce
+```json
+{
+  "statusCode": 201,
+  "headers": {
+    "Content-Type": "application/json"
+  },
+  "body": {
+    "jobId": "2df8fd91-70d0-4ed2-b542-406806e9d3f2",
+    "jobStatus": "UPLOADED"
+  }
+}
+```
+
+
