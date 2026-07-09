@@ -79,10 +79,10 @@ None of these names are fixed in any doc — they should be pinned in the CDK st
 
 ```
 Frontend
-   │  1. authenticate (Cognito) [planned]
+   │  1. authenticate (Cognito) [implemented]
    │  2. submit generation request via POST, jobId in body [planned]
    ▼
-API Gateway (REST, generation flow — separate from upload flow's) [planned]
+API Gateway (HTTP, generation flow — separate from upload flow's) [planned]
    │
    │  3. frontend opens/maintains a WebSocket connection to API Gateway,
    │     authenticated via Cognito (Lambda authorizer on $connect) — opened
@@ -125,7 +125,6 @@ Lambda: Bedrock Generation — consumes from SQS [planned]
 The DynamoDB item this Lambda reads was created earlier by the (also planned, separate) upload-confirmation Lambda, which performs the initial `PutItem` with `jobId`, `imageUrls`, `jobStatus = UPLOADED` right after the frontend confirms all 4 S3 PUTs succeeded (see [[Lambda - Presigned URL]]'s Data flow section and [[Data Model]] §3.1). This Lambda (Start Job) does not perform that initial write — it only reads and then transitions the status forward.
 
 ## Open questions & risks
-
 - **Idempotency keys**: deferred to a future iteration. The 409-on-`IN_PROGRESS`/`SUCCEEDED` check above is a lightweight guard, not a substitute — it doesn't protect against near-simultaneous concurrent requests (race between the `GetItem` check and the `UpdateItem`), only against a job that's already visibly past `UPLOADED`. Proper idempotency keys are needed to close that race, and are explicitly out of scope for now.
 
 - **Auth**: Cognito will be added later. Not a live risk today since this Lambda doesn't exist yet, but treat as a pre-deployment gate once built — without it, anyone able to reach the endpoint could start arbitrary (costly) Bedrock-backed runs against any `jobId`.
