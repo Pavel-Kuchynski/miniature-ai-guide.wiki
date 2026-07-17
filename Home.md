@@ -38,6 +38,7 @@ Lambda: presigned URL        Lambda: start job
                                          ▼
                                     S3 (PDF output)
 ```
+![alt](url)
 
 **Architecture change**: this pipeline previously used a Step Functions workflow to orchestrate a Bedrock AI step, a "Validate JSON" step, and a PDF Lambda step. That orchestration has been removed in favor of the single Bedrock-generation Lambda shown above — see [[High Level Design]] and [[Lambda - Bedrock Generation]] for the current design and open questions.
 
