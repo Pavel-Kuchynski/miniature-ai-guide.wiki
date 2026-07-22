@@ -1,5 +1,5 @@
 ## Create new upload uri
-- Name: /upload-urls
+- Path: /upload-urls
 - Method: POST
 - Content-Type: application/json
 
@@ -52,10 +52,10 @@
 }
 ```
 ---
-## create job status.
+## Create job status.
 This api will update job status and save record in database with status `UPLOADED`
 
-- Name: /jobs
+- Path: /jobs
 - Method: PUT
 - Content-Type: application/json
 
@@ -72,5 +72,18 @@ This api will update job status and save record in database with status `UPLOADE
   "jobStatus": "UPLOADED"
 }
 ```
+## Start job.
+**Descrtiption** This api triger to generate pdf instriction. 
+- Path: /jobs/{jobId}/instruction
+- Method: POST
+- Content-Type: application/json
+- empty body
+
+-response
+```json
+{
+  "jobId": "c3bd3f1c-45c5-43c5-adaf-dcdb55b9da46",
+  "jobStatus": "IN_PROGRESS"
+}
 
 
