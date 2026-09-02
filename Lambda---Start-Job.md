@@ -1,6 +1,6 @@
 # Lambda: Start Job
 
-**Status: Implemented** — not yet built. There is no `backend/` module for this Lambda in the repo; everything on this page is design-level, derived from [[High Level Design]] and [[Data Model]], not a description of shipped code. See [[Lambdas]] for the full Lambda index.
+**Status: Implemented** — is implemented and deployed. `backend/start_job` module for this Lambda in the repo; everything on this page is design-level, derived from [[High Level Design]] and [[Data Model]], not a description of shipped code. See [[Lambdas]] for the full Lambda index.
 
 ## Purpose (per [[High Level Design]])
 
