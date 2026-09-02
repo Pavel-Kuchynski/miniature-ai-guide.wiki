@@ -1,1 +1,1 @@
-# Lambda: Paint
+# Lambda Paint
