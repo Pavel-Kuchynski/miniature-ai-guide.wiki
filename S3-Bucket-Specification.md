@@ -1,153 +1,84 @@
 # S3 Bucket Specification
 
-This page is the single cross-cutting reference for **every S3 bucket** used by **Miniature AI Guide**, consolidating bucket-level detail that is otherwise scattered across [[High Level Design]] and the individual Lambda pages. It does not introduce new decisions — where a bucket's purpose, access pattern, or lifecycle is already decided elsewhere, this page cites that source; where it isn't, this page flags it as open rather than inventing a value, consistent with this project's documentation convention (see [[High Level Design]]'s "Status at a glance" and [[Lambda - Bedrock Generation]]'s Open Questions for the same convention applied elsewhere).
+Cross-cutting reference for every S3 bucket **Miniature AI Guide** uses, rebuilt from the code (`backend/*/handler.py`, `.github/workflows/`) and the module READMEs. The buckets and their policies are not defined in the repo (no IaC); bucket names come from environment variables, and settings such as lifecycle rules, encryption and CORS are marked Needs verification where the repo cannot confirm them.
 
-> **Status at a glance**: no S3 bucket in this list exists as IaC yet. The uploads bucket is the only one with a live dependent — [[Lambda - Presigned URL]] already assumes its existence via the `UPLOAD_BUCKET_NAME` env var, even though the bucket itself hasn't been created. All other buckets are fully planned, derived from [[High Level Design]] and the Lambda pages rather than from any shipped code.
+## 1. Bucket inventory
 
-> **Architecture change note**: the generation pipeline previously ran through Step Functions (Bedrock AI → Validate JSON → PDF Lambda). Per project-owner decision, that orchestration has been removed — [[Lambda - Start Job]] now triggers a single Lambda ([[Lambda - Bedrock Generation]]) that calls Bedrock and writes result images + result JSON directly to an output S3 bucket under a `<uuid>/` prefix; [[Lambda - PDF Generation]] then reads that output. This page reflects that current pipeline shape, not the earlier Step-Functions-based one — see [[High Level Design]]'s architecture change note for the full history.
+Four buckets are referenced. The earlier design's separate "Bedrock generation output" and "PDF output" buckets do not exist: all pipeline output goes to the single paint/results bucket.
 
-## 1. Bucket Inventory
-
-Four S3 buckets are referenced across the existing docs. All four use the same upload UUID (`jobId`) as their grouping prefix — see the "Naming convention" column below for the one nuance worth flagging.
-
-| # | Bucket (indicative name) | Status | Purpose |
+| # | Bucket | Env var / variable | Purpose |
 |---|---|---|---|
-| 1 | **Uploads bucket** (`UPLOAD_BUCKET_NAME`) | Planned † (assumed live by shipped code) | Stores the 4 user-submitted reference images under `uploads/<uuid>/<fileName>`. |
-| 2 | **Bedrock generation output bucket** (`GENERATION_OUTPUT_BUCKET_NAME`) | Planned | Stores Bedrock's result JSON plan and result images under `<uuid>/`. |
-| 3 | **PDF output bucket** (`OUTPUT_BUCKET_NAME`) | Planned | Stores the final rendered PDF painting guide. |
-| 4 | **Frontend static-hosting bucket** | Planned | Serves the static frontend UI (per `CLAUDE.md`'s "Frontend (S3 hosting)" line and [[Home]]'s architecture diagram). |
+| 1 | Uploads | `UPLOAD_BUCKET_NAME` | The user's reference image, `uploads/<jobId>/<safeFileName>` |
+| 2 | Static / config | `STATIC_BUCKET_NAME` | Prompts and the Vallejo palette, read by the Lambdas |
+| 3 | Paint / results | `PAINT_BUCKET_NAME` | Painted image and result files, `painted_images/<jobId>/…` |
+| 4 | Frontend hosting | `FRONTEND_S3_BUCKET` (GitHub variable) | The built web app |
 
-*Status legend follows [[High Level Design]] §2: **Planned** = not yet started; **Planned †** = not yet built, but already implicitly depended on by shipped code (here, [[Lambda - Presigned URL]] reads `UPLOAD_BUCKET_NAME` from its environment today).*
+### 1.1 Uploads bucket
 
-**On bucket #2 vs. #3 being distinct**: [[Lambda - Bedrock Generation]]'s Open Questions and [[Lambda - PDF Generation]]'s Open Questions both explicitly flag that whether the Bedrock-generation output bucket and the PDF output bucket are the *same* bucket or two separate buckets is **undecided**. This page follows [[High Level Design]] §2's component table, which lists them as two separate rows ("S3 — Bedrock generation output bucket" and "S3 — PDF output bucket") and therefore treats them as two buckets throughout — but flags this explicitly in §5 (Open Questions) rather than treating the two-bucket assumption as settled.
+- **Layout**: `uploads/<jobId>/<safeFileName>`. Exactly one non-empty object per job is expected; zero-byte "folder marker" objects are ignored by every reader.
+- **Writes**: the browser, with one `PUT` to the presigned URL from [[Lambda - Presigned URL]] (URL lifetime 900 s by default). The Lambda only signs.
+- **Reads**: [[Lambda ‐ Upload Confirmation]] and [[Lambda - Start Job]] (`ListObjectsV2` under the prefix); [[Lambda - Paint]] (list plus `GetObject` of the first key in sorted order).
+- **Access**: private (Block Public Access enabled, no versioning, per the `lambda_upload` README; the dev bucket there is `miniature-ai-guide-uploads-dev`). **CORS** must allow `PUT` with the `Content-Type` header from the frontend's origin, otherwise the browser reports "Network error while uploading to S3" (see `frontend/README.md`).
+- **Lifecycle**: not defined in the repo. Earlier design notes stated a 24-hour expiry on `uploads/` (plus [[Lambda - Periodic Cleanup]] as a backstop, which is not built) — Needs verification.
 
-### 1.1 Per-bucket detail
+### 1.2 Static / config bucket
 
-#### Bucket 1 — Uploads bucket
-
-- **Purpose**: holds the 4 reference images a user submits per generation job. Input only — never a deliverable.
-- **Writes**: the frontend, via 4 direct HTTPS `PUT`s using presigned URLs issued by [[Lambda - Presigned URL]] (the Lambda itself never touches object bytes — it only mints URLs). See that page's Data flow section.
-- **Reads**: [[Lambda - Start Job]] (existence check only — via `HeadObject`/`ListBucket` and/or `GetObject` used purely for a presence check, not content reads; exact action(s) not yet finalized, per that page's IAM considerations); [[Lambda - Bedrock Generation]] (`GetObject`, to pass the 4 images to Bedrock — see that page's IAM considerations); [[Lambda - Periodic Cleanup]] (backstop deletion scan).
-- **Naming convention**: `uploads/<uuid>/<safeFileName>` — shares its literal-prefix-then-ID shape with bucket 3's `pdfs/<jobId>/...` convention (see §1.1 Bucket 3); only bucket 2 uses a bare `<uuid>/` prefix at the bucket root, per [[Lambda - Bedrock Generation]]. This is a real, minor naming inconsistency worth flagging (see §5) rather than glossing over, though it has no functional impact since each bucket's prefix convention is self-contained.
-- **Access model**: private; all access is via presigned URLs (`PUT` for upload, generated by [[Lambda - Presigned URL]]) or backend IAM roles ([[Lambda - Start Job]], [[Lambda - Bedrock Generation]], [[Lambda - Periodic Cleanup]]). Never public.
-
-#### Bucket 2 — Bedrock generation output bucket
-
-- **Purpose**: holds Bedrock's output — the structured JSON painting plan and any result images — per job.
-- **Writes**: [[Lambda - Bedrock Generation]] only (`s3:PutObject`, per that page's IAM considerations).
-- **Reads**: [[Lambda - PDF Generation]] only (`s3:GetObject`, per that page's IAM considerations, which explicitly notes this is new read access this Lambda did not need under the old Step-Functions-input design).
-- **Naming convention**: `<uuid>/plan.json`, `<uuid>/image_*.*` — illustrative only; [[Lambda - Bedrock Generation]] explicitly flags the exact key convention as **not confirmed by any doc**.
-- **Access model**: private; accessed only via backend IAM roles. No presigned URLs are described for this bucket in any doc — it is purely an internal handoff between two Lambdas, never exposed to the frontend/end user.
-
-#### Bucket 3 — PDF output bucket
-
-- **Purpose**: holds the final rendered PDF painting guide — the actual user-facing deliverable.
-- **Writes**: [[Lambda - PDF Generation]] only.
-- **Reads**: no backend Lambda reads this bucket back; delivery is via presigned GET URL directly to the end user's browser (see [[High Level Design]] §4, "PDF delivery via presigned GET from a separate output bucket").
-- **Naming convention**: illustrative `pdfs/<jobId>/guide.pdf`, per [[Lambda - PDF Generation]] — explicitly **not confirmed by any doc**.
-- **Access model**: private, never made public. The backend hands the frontend a presigned GET URL once `jobStatus = SUCCEEDED` (see [[Data Model]] §2.3). Whether `pdfUrl` is stored in DynamoDB as a durable S3 key (presigned URL minted on demand) or as a baked-in presigned URL is itself undecided — see [[Lambda - PDF Generation]]'s Open Questions and [[Data Model]] §2.2.
-
-#### Bucket 4 — Frontend static-hosting bucket
-
-- **Purpose**: serves the static frontend UI (HTML/CSS/JS) where the user uploads images and requests/downloads a guide.
-- **Writes**: a deployment pipeline (not yet designed — no CI/CD Lambda or CodePipeline/CodeBuild setup is described anywhere in the docs).
-- **Reads**: end users' browsers, over plain HTTPS `GET` (typically fronted by CloudFront in a standard static-hosting pattern, though **no doc describes a CloudFront distribution for this bucket** — see §5).
-- **Naming convention**: n/a — this bucket does not use the `<uuid>/` job-scoped prefix convention at all; it serves static assets unrelated to any particular job.
-- **Access model**: this is the one bucket in the set that plausibly needs some public-facing read access (directly, or via CloudFront using Origin Access Control) — see §2's public-access discussion. No doc confirms the exact hosting mechanism (S3 static website hosting vs. CloudFront + private S3 origin) — flagged as open in §5.
-
-## 2. Bucket Policies, Permissions & Access Control
-
-| Bucket | Least-privilege IAM pattern | Public access | CORS |
-|---|---|---|---|
-| Uploads | `s3:PutObject` on `uploads/<uuid>/*` only for the presigned-URL grant (per [[Lambda - Presigned URL]]'s design considerations — no IAM policy conditions like `Content-Length` or `x-amz-content-sha256` are enforced today beyond what's baked into the presigned URL, a flagged trade-off, not a gap in this page's summary); read-only `HeadObject`/`ListBucket` scoped to `uploads/<jobId>/*` for [[Lambda - Start Job]]; `s3:GetObject` scoped to `uploads/<uuid>/*` for [[Lambda - Bedrock Generation]] (per that page's IAM considerations, "should not have broader read access... than the single job it's processing"). | **Block Public Access should be fully enabled.** All access is via presigned URLs or backend IAM roles — no doc describes any direct public access to this bucket. | Required: the frontend's browser-side `PUT` to a presigned URL is a cross-origin request from wherever the frontend is hosted (bucket #4, or a custom domain) to the uploads bucket's S3 endpoint. **No doc specifies a CORS configuration** (allowed origins, methods, headers) for this bucket — flagged as open in §5. |
-| Bedrock generation output | `s3:PutObject` for [[Lambda - Bedrock Generation]], ideally scoped to a `<uuid>/*` prefix condition (per that page's IAM considerations, "not bucket-wide, not `s3:*`"); `s3:GetObject` for [[Lambda - PDF Generation]] scoped to the same bucket/prefix (per that page's IAM considerations). | **Block Public Access should be fully enabled.** Purely an internal Lambda-to-Lambda handoff bucket — no doc describes any user-facing or presigned-URL access to it. | Not applicable — no browser ever talks to this bucket directly. |
-| PDF output | `s3:PutObject` for [[Lambda - PDF Generation]], ideally scoped to a `pdfs/*` (or equivalent) prefix (per that page's IAM considerations, "not bucket-wide, not `s3:*`"); this Lambda's execution role also needs whatever underlies `generate_presigned_url` for `get_object` (per that page's note, this typically needs no extra IAM action beyond `s3:GetObject` on the target object, since presigned URL generation is a local SDK operation). No other Lambda reads this bucket. | **Block Public Access should be fully enabled** — [[High Level Design]] §2 explicitly states this bucket is "Never made public; the backend hands the frontend a presigned GET URL." | Required for the browser's direct `GET` against the presigned URL, cross-origin from the frontend's origin. **No doc specifies a CORS configuration** for this bucket either — flagged as open in §5. |
-| Frontend hosting | A deployment role/pipeline would need `s3:PutObject`/`s3:DeleteObject` scoped to this bucket only — no such pipeline is designed yet (see §5). If fronted by CloudFront (recommended, not yet decided — see §5), the bucket itself should stay private with access restricted to CloudFront via Origin Access Control (OAC), rather than a public bucket policy. | **The one bucket where some public-reachability is expected** — either via direct S3 static-website hosting (bucket policy allowing public `GetObject`) or, preferably from a Well-Architected security standpoint, via CloudFront + OAC with the bucket itself kept private. **Not decided which approach** — see §5. | Not typically needed for the hosting bucket itself (same-origin asset loads), though the frontend's own calls *to* API Gateway (not to this bucket) would need CORS configured on API Gateway, which is out of scope for this page. |
-
-**Cross-cutting note**: every Lambda page in this doc set ([[Lambda - Presigned URL]], [[Lambda - Start Job]], [[Lambda - Bedrock Generation]], [[Lambda - PDF Generation]]) already states its own least-privilege IAM posture under an "IAM considerations" heading. This table summarizes and cross-references those, rather than re-deriving new IAM scope — treat the individual Lambda pages as the source of truth if this table and a Lambda page ever appear to disagree.
-
-## 3. Lifecycle Policies
-
-| Bucket | Lifecycle policy | Source / status |
+| Key | Read by | Content |
 |---|---|---|
-| Uploads | **Decided: 24-hour expiry** on objects under `uploads/`, via S3 Lifecycle rule, backed by [[Lambda - Periodic Cleanup]] as a backstop for anything the rule misses (clock skew, rule misconfiguration, objects written just before a rule change). | [[High Level Design]] §4, §5; [[Lambda - Presigned URL]]; [[Lambda - Periodic Cleanup]]. |
-| PDF output | **Decided: 5-day expiry**, via its own separate S3 Lifecycle policy — deliberately independent of the uploads bucket's 24-hour window (different rationale: PDFs are the deliverable and get a short grace window for the user to download them, vs. uploads being transient input with no value after the job runs). | [[High Level Design]] §4, §5. |
-| Bedrock generation output | **Open — not decided.** [[Lambda - Bedrock Generation]]'s Open Questions explicitly flag: "no retention policy is defined for this Lambda's own output distinct from the existing uploads-bucket (24h) / PDF-output-bucket (5-day) policies." If this bucket turns out to be the *same* bucket as the PDF output bucket (see §1's open question on bucket identity), the existing 5-day policy would need to be confirmed as covering these intermediate objects too — not assumed by default. | [[Lambda - Bedrock Generation]] Open Questions. |
-| Frontend hosting | **Not applicable / not discussed.** Static site assets are typically not subject to time-based expiry (they're overwritten on each deploy, not accumulated per-job) — no doc treats this as an open lifecycle question, and this page doesn't invent one. | n/a |
+| `prompts/paint_images_prompt.txt` | [[Lambda - Paint]] | Painting prompt for OpenAI (a copy of `docs/paint_images_prompt.txt` in the main repo) |
+| `prompts/miniature-photo-to-rgb-prompt.md` | [[Lambda - Bedrock Generation]] | Colour-extraction prompt for Bedrock (copy in `docs/miniature-photo-to-rgb-prompt.md`) |
+| `vallejo/vallejo_colors.csv` | [[Lambda - Send Result]] | Vallejo palette, columns `reference,Color,name,r,g,b,hex` |
 
-**Do not conflate the uploads bucket's 24-hour policy with the PDF output bucket's 5-day policy** — per [[High Level Design]] §4's explicit warning, they are different buckets, different policies, and different rationale. This page carries that distinction forward rather than restating a single blended "expiry" figure.
+The repo does not say how these objects get into the bucket; changing the files under `docs/` does not update the bucket by itself. Access is read-only (`GetObject`) for the Lambdas.
 
-## 4. Data Flow Across Buckets
+### 1.3 Paint / results bucket
 
-Consistent with the diagrams in [[Home]], [[High Level Design]] §3, and the individual Lambda pages:
+| Key | Written by | Read by |
+|---|---|---|
+| `painted_images/<jobId>/image_0.png` | [[Lambda - Paint]] (via a 5-minute presigned PUT it signs for itself) | Bedrock Generation (`GetObject`); the browser via a 1-hour presigned URL |
+| `painted_images/<jobId>/result.json` | [[Lambda - Bedrock Generation]] (`PutObject`) | Send Result |
+| `painted_images/<jobId>/result_vallejo.json` | [[Lambda - Send Result]] (`PutObject`) | The browser via a 1-hour presigned URL |
+
+- **Delivery**: the result Lambda returns presigned GET URLs (`PRESIGNED_URL_TTL_SECONDS = 3600`) for `result_vallejo.json` and `image_0.png` in the WebSocket message. The URLs inherit the signing role's permissions: that role needs `s3:GetObject` on `painted_images/*` or the URLs answer 403.
+- **Access**: private; Block Public Access must stay on (presigned URLs work without public access).
+- **CORS**: required for browser `GET` from the frontend's origin — only the `GET` method is needed. Setup steps are in `docs/s3-cors-setup.md` in the main repo (written in Russian; it names `result.json`, but the browser actually downloads `result_vallejo.json`; both live under the same prefix, so the same rule covers them).
+- **Lifecycle**: not defined in the repo. Nothing in the code deletes these objects, so retention is whatever the bucket configuration says — Needs verification. The earlier 5-day expiry applied to PDFs, which are not produced.
+
+### 1.4 Frontend hosting bucket
+
+Written by `deploy-frontend.yml`: `aws s3 sync ./dist s3://$FRONTEND_S3_BUCKET --delete`, followed by a CloudFront invalidation when `CLOUDFRONT_DISTRIBUTION_ID` is set. `docs/IAM-PERMISSIONS-AMD-ROLES.md` describes a policy that grants read access to a CloudFront distribution only (private bucket behind CloudFront with Origin Access Control). See [[CI-CD]] and [[Frontend]].
+
+## 2. Data flow across buckets
 
 ```
-                    ┌──────────────────────┐
-                    │  Frontend hosting     │
-                    │  bucket (S3, static)  │◀── served to end user's browser
-                    └──────────────────────┘
-                                                (no data-pipeline relationship
-                                                 to the buckets below — serves
-                                                 the UI only)
-
-  UPLOAD FLOW                                   GENERATION FLOW
-
-  User (browser)                                User (browser)
-       │ 4x presigned PUT                             │ WebSocket push (PDF link)
-       ▼                                               │
-┌─────────────────┐                                    │
-│ 1. Uploads       │                                   │
-│    bucket        │                                   │
-│ uploads/<uuid>/  │                                   │
-└────────┬─────────┘                                   │
-         │ read (HeadObject: Start Job;                │
-         │       GetObject: Bedrock Generation)         │
-         ▼                                              │
-   Lambda: Start Job  ──▶  Lambda: Bedrock Generation    │
-                                  │ write (PutObject)     │
-                                  ▼                       │
-                        ┌──────────────────────┐          │
-                        │ 2. Bedrock generation │          │
-                        │    output bucket      │          │
-                        │    <uuid>/plan.json,  │          │
-                        │    <uuid>/image_*.*   │          │
-                        └──────────┬───────────┘          │
-                                   │ read (GetObject)      │
-                                   ▼                       │
-                          Lambda: PDF Generation           │
-                                   │ write (PutObject)      │
-                                   ▼                        │
-                        ┌──────────────────────┐            │
-                        │ 3. PDF output bucket  │            │
-                        │    pdfs/<jobId>/...   │────────────┘
-                        └──────────────────────┘
-                          (presigned GET URL delivered
-                           to browser over WebSocket)
+Browser ──PUT (presigned)──▶ [1 Uploads]  uploads/<jobId>/<file>
+                                  │  list: Upload Confirmation, Start Job
+                                  │  list + get: Paint
+                                  ▼
+            [2 Static] prompts/paint_images_prompt.txt ──▶ Paint ──▶ [3 Results] painted_images/<jobId>/image_0.png
+                                                                              │ get
+            [2 Static] prompts/miniature-photo-to-rgb-prompt.md ──▶ Bedrock ──▶ painted_images/<jobId>/result.json
+                                                                              │ get
+            [2 Static] vallejo/vallejo_colors.csv ──▶ Send Result ──▶ painted_images/<jobId>/result_vallejo.json
+                                                                              │
+Browser ◀──GET (presigned, 1 h)── image_0.png, result_vallejo.json ◀──────────┘
 ```
 
-**Prefix convention across the pipeline**: buckets 1 and 3 both use a literal-prefix-then-ID shape — `uploads/<uuid>/...` and `pdfs/<jobId>/...` respectively — while bucket 2 uses a bare `<uuid>/...` prefix at the bucket root (no equivalent literal segment). All three still group every object for one job under the same UUID value — the grouping convention (`<uuid>` as the correlating key) is consistent; only bucket 2's lack of a leading literal path segment differs from buckets 1 and 3. See §5 for whether this inconsistency is worth resolving.
+All three prefixes use the same `<jobId>` UUID (`uploads/<jobId>/…` in bucket 1, `painted_images/<jobId>/…` in bucket 3). The earlier note about an inconsistent bare `<uuid>/` prefix no longer applies.
 
-## 5. Open Questions & Risks
+## 3. Open questions and risks
 
-None of the following are resolved by any existing doc — flagged explicitly rather than presented as decided, consistent with this project's documentation convention:
+- **Lifecycle and retention**: no rule is visible in the repo for any bucket, and no Lambda deletes data. Uploaded photos and generated images could be retained indefinitely if no rules exist — Needs verification.
+- **Encryption and versioning** are not mentioned anywhere in the code or READMEs (only "no versioning" for the dev uploads bucket).
+- **CORS** has to be configured on two buckets (PUT on uploads, GET on results); both are manual and per-origin.
+- **Prompt and palette deployment** into the static bucket is manual and undocumented.
+- **IAM** policies are only partly documented: examples exist for `bedrock`, `result` and in `docs/IAM-PERMISSIONS-AMD-ROLES.md` for the upload-side Lambdas and the WebSocket Lambdas; none is stored for `paint`.
 
-- **Bucket 2/3 identity undecided**: whether the Bedrock-generation output bucket and the PDF output bucket are the same bucket or two distinct buckets is explicitly unresolved on both [[Lambda - Bedrock Generation]]'s and [[Lambda - PDF Generation]]'s Open Questions. This materially affects §3's lifecycle table (a shared bucket would need one policy covering both object types) and §2's IAM table (a shared bucket needs prefix-level, not bucket-level, IAM scoping to keep the two Lambdas' access separate).
-- **Bedrock generation output bucket lifecycle undecided**: no retention period has been decided for this bucket if it turns out to be distinct from the PDF output bucket (see [[Lambda - Bedrock Generation]]'s Open Questions). This page does not invent a number — it should be set explicitly, likely bounded below the PDF bucket's 5 days, since these are intermediate artifacts, not the deliverable.
-- **CORS configuration undecided for both presigned-URL-facing buckets**: the uploads bucket (browser `PUT`) and the PDF output bucket (browser `GET`) both require a CORS policy for the frontend's origin to interact with them directly, but no doc specifies allowed origins, methods, or headers for either. This should be decided alongside the frontend's hosting domain/CloudFront setup.
-- **Encryption at rest not mentioned anywhere**: no existing doc specifies whether SSE-S3, SSE-KMS, or a customer-managed KMS key is used for any bucket. Given this is a pet-project-scale system per [[High Level Design]] §4, SSE-S3 (S3-managed keys, no extra cost) would be a reasonable default recommendation, but this page is not aware of any doc that has actually decided this — flagged as open rather than assumed.
-- **Versioning not mentioned anywhere**: no doc discusses whether any bucket (especially the two output buckets, where an accidental overwrite/duplicate-invocation scenario is explicitly flagged as an open idempotency question on both [[Lambda - Bedrock Generation]] and [[Lambda - PDF Generation]]) should have S3 Versioning enabled. Versioning could mitigate some of those idempotency risks (recovering a prior object version after an unintended overwrite) but would also interact with the lifecycle policies in §3 (expiring non-current versions needs its own rule) — not decided, and not assumed here.
-- **Frontend hosting mechanism undecided**: whether the frontend bucket uses S3 static website hosting with a public bucket policy, or (the more Well-Architected-aligned option) a private bucket behind CloudFront with Origin Access Control, is not specified anywhere in [[High Level Design]], [[Home]], or `CLAUDE.md`. This is the one place in the whole bucket inventory where "should this be public" is a live, undecided question rather than a settled "no."
-- **Naming-prefix inconsistency (`uploads/`/`pdfs/`-prefixed vs. bare `<uuid>/`)**: flagged in §1.1 and §4 — the uploads bucket and the PDF output bucket both nest under a literal prefix segment (`uploads/` and `pdfs/` respectively) before the ID, while the Bedrock generation output bucket alone uses a bare `<uuid>/` prefix at the bucket root. This has no functional impact today (each bucket's own convention is internally consistent and no cross-bucket key-matching logic depends on the segment being identical), but is worth a deliberate decision (standardize on one style, or explicitly accept the difference) before CDK bucket/IAM-condition definitions are written, since IAM prefix-scoping conditions (per each Lambda's IAM considerations sections) will encode whichever convention is chosen.
-- **Cross-bucket IAM boundaries not yet finalized in IaC**: every IAM scope described in §2 is a design-level intent stated on the relevant Lambda's page, not a written policy — per [[High Level Design]] §4's AWS CDK decision, these need to be captured as actual CDK-defined least-privilege policies (ideally with prefix-level conditions, not just bucket-level `Resource` ARNs) when each bucket and Lambda is built, not assumed to follow automatically from this page's summary.
-- **No deployment pipeline described for the frontend bucket**: no CI/CD mechanism (CodePipeline/CodeBuild, GitHub Actions, or otherwise) for publishing frontend assets to bucket 4 is described in any doc — this page surfaces it as a gap rather than assuming a default.
+## 4. Related Pages
 
-## 6. Related Pages
-
-- [[High Level Design]] — overall architecture; §2's component table and §4's design trade-offs are this page's primary source for bucket purposes, lifecycle decisions, and the Step Functions removal context
-- [[Data Model]] — DynamoDB schema; `imageUrls` and `pdfUrl` attributes reference objects in the uploads and PDF output buckets respectively
-- [[Lambdas]] — Lambda function index; cross-reference for which Lambda touches which bucket
-- [[Lambda - Presigned URL]] — issues the presigned `PUT` URLs for the uploads bucket; owns the `uploads/<uuid>/` naming convention
-- [[Lambda - Bedrock Generation]] — writes to the Bedrock generation output bucket; source for that bucket's open bucket-identity and lifecycle questions
-- [[Lambda - PDF Generation]] — reads from the Bedrock generation output bucket, writes to the PDF output bucket
-- [[Lambda - Periodic Cleanup]] — S3 lifecycle backstop for the uploads bucket
-- [[Home]] — project overview and the original architecture diagram this page's data-flow diagram stays consistent with
+- [[High Level Design]] — architecture
+- [[Data Model]] — `imageUrls` references objects in the uploads bucket
+- [[Lambdas]] — Lambda index
+- [[Lambda - Presigned URL]], [[Lambda ‐ Upload Confirmation]], [[Lambda - Start Job]], [[Lambda - Paint]], [[Lambda - Bedrock Generation]], [[Lambda - Send Result]] — per-Lambda S3 access
+- [[Lambda - Periodic Cleanup]] — planned backstop, not built
+- [[Home]] — project overview

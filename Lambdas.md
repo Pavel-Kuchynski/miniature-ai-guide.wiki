@@ -1,25 +1,28 @@
 # Lambda Functions
 
-This page is the index ("block") of all Lambda functions in **Miniature AI Guide**, per the component breakdown in [[High Level Design]] §2. Each Lambda has its own page with implementation details; this page only tracks status and links out.
+Index of all Lambda functions in **Miniature AI Guide**. Each Lambda has its own page with implementation details; this page only tracks status, trigger and module path. Status below reflects the code in the main repo (`backend/<module>/`); a Lambda is "Implemented" when its handler and deploy workflow exist (see [[CI-CD]]). Infrastructure (function configuration, triggers, IAM) is not defined in the repo.
 
-| Lambda | Status | Page |
-|---|---|---|
-| Presigned URL (`backend/lambda_upload`) | **Implemented** | [[Lambda - Presigned URL]] |
-| Upload confirmation (DynamoDB `PutItem`) | **Implemented**| [[Lambda ‐ Upload Confirmation]] |
-| Start job | **Implemented**| [[Lambda - Start Job]] |
-| Paint | Planed | [[Lambda - Paint]] 
-| Bedrock generation | Planned | [[Lambda - Bedrock Generation]] |
-| Periodic cleanup (S3 lifecycle backstop) | Planned | [[Lambda - Periodic Cleanup]] |
-| `$connect` route handler | **Implemented**| [[Lambda - WebSocket Connect]] |
-| `$disconnect` route handler | **Implemented**| [[Lambda - WebSocket Disconnect]] |
-| PDF Lambda | Planned | [[Lambda - PDF Generation]] |
+| Lambda | Module | Trigger | Status | Page |
+|---|---|---|---|---|
+| Presigned URL | `backend/lambda_upload` | API Gateway REST `POST /upload-urls` | **Implemented** | [[Lambda - Presigned URL]] |
+| Upload confirmation | `backend/upload-confirmation` | API Gateway REST `PUT /jobs` | **Implemented** | [[Lambda ‐ Upload Confirmation]] |
+| `$connect` route handler | `backend/open_connection` | API Gateway WebSocket `$connect` | **Implemented** | [[Lambda - WebSocket Connect]] |
+| `$disconnect` route handler | `backend/close_connection` | API Gateway WebSocket `$disconnect` | **Implemented** | [[Lambda - WebSocket Disconnect]] |
+| Start job | `backend/start_job` | API Gateway REST `POST /jobs/{jobId}/instruction` | **Implemented** | [[Lambda - Start Job]] |
+| Paint | `backend/paint` | SQS paint queue | **Implemented** | [[Lambda - Paint]] |
+| Bedrock generation | `backend/bedrock` | SQS guide-creation queue | **Implemented** | [[Lambda - Bedrock Generation]] |
+| Send result | `backend/result` | SQS result queue | **Implemented** | [[Lambda - Send Result]] |
+| PDF generation | — | — | Planned, no code | [[Lambda - PDF Generation]] |
+| Periodic cleanup (S3 lifecycle backstop) | — | EventBridge schedule (planned) | Planned, no code | [[Lambda - Periodic Cleanup]] |
 
-**Architecture note**: the generation pipeline no longer uses Step Functions to orchestrate Bedrock invocation, JSON validation, and PDF rendering as separate states. Per a project-owner decision, a single Lambda ([[Lambda - Bedrock Generation]]) calls Amazon Bedrock and writes the result JSON/images directly to a separate output S3 bucket under a `<uuid>/` prefix; [[Lambda - PDF Generation]] then picks that up (trigger mechanism not yet decided — see that page) to render the final PDF. See [[High Level Design]] for the updated pipeline shape.
+**Pipeline note**: the generation pipeline is `start_job` → paint queue → `paint` → guide-creation queue → `bedrock` → result queue → `result` (→ WebSocket). There is no Step Functions state machine and no PDF step. Job statuses are written by `upload-confirmation`, `start_job`, `paint` and `bedrock` only; `result` never writes DynamoDB — see [[Data Model]].
 
-See [[High Level Design]] for how these fit into the overall architecture, data flow, and design trade-offs.
+Conventions shared by the newer modules (`start_job`, `paint`, `bedrock`, `result`): flat module imports, a cached boto3 client factory `_get_client`, structured JSON logging with `jobId` and `stage` (`StructuredLoggerAdapter`), required environment variables read with `os.environ[...]` at call time (an unset variable raises `KeyError` at the point of use), and pytest-based tests.
 
 ## Related Pages
 
 - [[Home]] — project overview and current status
-- [[High Level Design]] — detailed architecture: components, data flow, design trade-offs, and open risks
-- [[S3 Bucket Specification]] — all S3 buckets these Lambdas read from/write to: purpose, access control, and lifecycle policies
+- [[High Level Design]] — architecture, data flow and design considerations
+- [[S3 Bucket Specification]] — the buckets these Lambdas read from and write to
+- [[SQS Queue Specification]] — the queues that connect the pipeline stages
+- [[Data Model]] — the DynamoDB jobs table

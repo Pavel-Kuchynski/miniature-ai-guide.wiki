@@ -1,141 +1,87 @@
 # Data Model
 
-This page documents the DynamoDB table backing **Miniature AI Guide**: its schema, access patterns, TTL strategy, and billing mode. It expands on the "jobs/correlation table" introduced at a high level in [[High Level Design]] §2/§4 — that page intentionally stopped short of attribute-level schema and access-pattern design ("*Residual follow-up: exact table schema (attribute names, TTL attribute, GSIs if any) is not yet finalized*", §5). This page resolves that follow-up and is the source of truth for the table's schema going forward.
-
-**Status: Planned** — the table does not exist as IaC yet. No Lambda in the repo currently reads/writes DynamoDB (only [[Lambda - Presigned URL]] is implemented, and it does not touch this table). This page documents the decided design so the CDK stack and the "start job"/WebSocket/PDF Lambdas can be built against a single, stable schema.
+This page documents the DynamoDB table behind **Miniature AI Guide** as the code uses it today: attributes, `jobStatus` values and transitions, access patterns and the secondary index. It was rewritten from the code in `backend/*/handler.py`; the table itself is not defined in the repo (no IaC), so table settings such as billing mode and whether TTL is switched on are Needs verification.
 
 ## 1. Overview
 
-One item = one generation job = one upload UUID. The table correlates four things that would otherwise need separate lookups:
+One item = one job. The job ID is the UUID that [[Lambda - Presigned URL]] generates for the `uploads/<uuid>/` prefix; the same string is the S3 prefix, the DynamoDB key, the `jobId` in SQS messages and WebSocket messages, and in log lines. There is a single table (the name comes from `JOBS_TABLE_NAME`; the module READMEs use `miniature-ai-jobs` as an example and `docs/IAM-PERMISSIONS-AMD-ROLES.md` calls it `MiniatureGuideJobs`) with one entity type. State is decentralized: each Lambda writes the status transitions it owns, and every transition after creation is a **conditional write** on the previous status.
 
-1. **Upload UUID** — the key produced by [[Lambda - Presigned URL]] as the `uploads/<uuid>/` S3 prefix.
-2. **The 4 uploaded image locations** — so the "start job" Lambda ([[Lambda - Start Job]]) can resolve `uuid → image URLs` without the frontend re-passing raw S3 keys.
-3. **Generation job status** — written/updated across the generation pipeline ([[Lambda - Start Job]] → [[Lambda - Bedrock Generation]] → [[Lambda - PDF Generation]] — see the architecture change note below) directly by whichever Lambda owns a given transition (decentralized, confirmed), and read implicitly wherever status matters (job start validation, PDF Lambda completion, failure handling). A separate, UI-only `result` SQS queue carries live notifications about these transitions to the frontend — see §3.9.
-4. **The active WebSocket `connectionId`** — so [[Lambda - Send Result]] knows which open connection to push progress/results to, and so [[Lambda - WebSocket Connect]] / [[Lambda - WebSocket Disconnect]] can write/clear it.
+## 2. Table
 
-**Architecture change note**: earlier versions of this page and [[High Level Design]] described the generation pipeline as orchestrated by Step Functions (Bedrock AI → Validate JSON → PDF Lambda), with the Step Functions `Catch` state owning failure writes (`jobStatus = FAILED`, `errorMessage`). Per a project-owner decision, Step Functions orchestration has been removed: the pipeline is now [[Lambda - Start Job]] → [[Lambda - Bedrock Generation]] → [[Lambda - PDF Generation]], hooked together via dedicated SQS queues (`bedrock_generate`, `pdf_generate`) rather than a state machine.
-
-**Failure-ownership resolution (confirmed)**: the gap left by removing the Step Functions `Catch` state is now closed. Ownership is **decentralized** — each of [[Lambda - Start Job]], [[Lambda - Bedrock Generation]], and [[Lambda - PDF Generation]] writes its own `jobStatus`/`errorMessage` transitions directly to this table when it fails, rather than delegating that write to a downstream component. Delivery of that failure (and of intermediate progress) to the frontend is handled separately, over a UI-only `result` SQS queue consumed by [[Lambda - Send Result]] — see §3.10 below. Any remaining "Step Functions" mentions elsewhere on this page describe the **prior** design and are historical context, not a live gap anymore.
-
-**Single-table design, confirmed.** [[High Level Design]] §4 already decided this ("*one item per UUID... no need for a multi-entity single-table pattern... given the 1:1 UUID→job relationship*"), and nothing uncovered while writing this page changes that conclusion. There is exactly one entity type (a "job"), a strict 1:1 relationship between an upload UUID and a job, and no cross-entity access pattern (e.g., "all jobs for a user," "job history") that would justify either a second table or a multi-entity single-table pattern (composite sort keys, item-type discriminator attributes, etc.). Revisit only if a future requirement introduces a second entity type genuinely related to jobs (e.g., persistent user accounts with job history) — not before.
-
-## 2. Table: `MiniatureGuideJobs` (name indicative — pin exact name in CDK)
-
-### 2.1 Primary key
-
-| Key type | Attribute | Type | Notes |
-|---|---|---|---|
-| Partition key (PK) | `jobId` | String (S) | The upload UUID (`uuid.uuid4()` string, e.g. `"3fa2...c9"`), generated by [[Lambda - Presigned URL]]. No sort key — one item per job, so a simple primary key is sufficient. |
-
-**Naming resolution**: [[High Level Design]] and the Lambda pages use `uuid`, `jobId`, and "the upload UUID" interchangeably, explicitly noting they're "the exact same value" (HLD §3.2). This page standardizes on **`jobId`** as the DynamoDB attribute name (clearer intent as a table key than a generic `uuid`), while `jobId` and the upload UUID remain byte-for-byte the same string everywhere else in the system (S3 prefixes, WebSocket messages, log lines). No translation/mapping step exists or is needed.
-
-### 2.2 Full attribute schema
-
-| Attribute | Type | Written by | Purpose |
-|---|---|---|---|
-| `jobId` | S (PK) | Backend (Lambda), triggered by frontend after uploads complete — at initial `PutItem` | Upload UUID; job identifier; S3 key prefix name. |
-| `imageUrls` | List of String (L of S) | Backend (Lambda), triggered by frontend after uploads complete — at initial `PutItem` | The 4 S3 object URLs/keys under `uploads/<jobId>/`, resolved by [[Lambda - Start Job]] before triggering [[Lambda - Bedrock Generation]]. Stored as full `s3://bucket/key` URLs (or bucket+key pairs) rather than presigned URLs — presigned PUT URLs are for the upload itself and expire in 900s by default; what's persisted here is the durable object reference, not a time-limited URL. |
-| `jobStatus` | String (S), enum | Backend (Lambda), triggered by frontend after uploads complete — initial write; [[Lambda - Start Job]] / [[Lambda - Bedrock Generation]] / [[Lambda - PDF Generation]] (transitions — see architecture change note above; the failure-transition owner is currently unconfirmed) | Current job state. See §2.3 for the enum and transition owners. |
-| `connectionId` | String (S), nullable/absent | [[Lambda - WebSocket Connect]] (sets), [[Lambda - WebSocket Disconnect]] (clears), [[Lambda - Send Result]] (clears on `GoneException`) | The active API Gateway WebSocket connection ID for this job, if one is currently open. Absent (not an empty string — see §3) when no connection is open. **Confirmed**: [[Lambda - Send Result]] only ever touches this one attribute on this table (to clear it on `GoneException`) — it does not write `jobStatus`, `pdfUrl`, or `errorMessage`; see §3.10. |
-| `pdfUrl` | String (S), optional | [[Lambda - PDF Generation]], on success | Presigned S3 GET URL (or the S3 key, with the presigned URL minted on demand — see resolution note below) for the generated PDF in the output bucket. Only present once `jobStatus = SUCCEEDED`. |
-| `errorMessage` | String (S), optional | **Decentralized (confirmed)** — whichever pipeline Lambda ([[Lambda - Start Job]], [[Lambda - Bedrock Generation]], or [[Lambda - PDF Generation]]) fails writes this directly, synchronously with its own `jobStatus = FAILED` write. See §1's Failure-ownership resolution and §3.7. | Human-readable failure reason (e.g., "Bedrock retries exhausted", "JSON validation failed"), retained on the item for debugging and additionally relayed to the frontend over WebSocket via the `result` queue / [[Lambda - Send Result]] (best-effort, not sourced from this attribute directly — the failing Lambda sends its own copy of the message to the queue). Only present once `jobStatus = FAILED`. |
-| `createdAt` | String (S), ISO-8601 | Backend (Lambda), triggered by frontend after uploads complete — at initial `PutItem` | Job creation timestamp. Audit/debugging field; not used as a sort key since there's no query pattern that needs range queries over time (see §3). |
-| `updatedAt` | String (S), ISO-8601 | Every writer, on every update | Last-modified timestamp. Useful for CloudWatch-driven debugging of stuck jobs (e.g., "status is still `IN_PROGRESS` and `updatedAt` is 20 minutes old"). |
-| `ttl` | Number (N), Unix epoch seconds | Backend (Lambda), triggered by frontend after uploads complete — at initial `PutItem` | DynamoDB TTL attribute. See §4 for the value and rationale. |
-
-**Schema inconsistency found and resolved**: [[High Level Design]] §3.1's upload-flow diagram shows the *frontend* writing `{ uuid, imageUrls[4], jobStatus: "uploaded" }` directly to DynamoDB, while §2's component table describes the write as happening generically as part of "the upload flow" and implies [[Lambda - Start Job]] is the first reader. Taken literally, "frontend writes to DynamoDB" would mean either (a) the browser has direct, credentialed DynamoDB access (a significant IAM/security surface not discussed anywhere else in the design), or (b) this is shorthand for "the upload flow results in this item existing" without pinning down which backend component performs the write. Given that every other write in this system goes through a Lambda (never directly from the browser), and that [[Lambda - Presigned URL]]'s own page describes itself as only issuing presigned URLs — not writing to DynamoDB — **this page resolves the ambiguity as: the frontend triggers the write by calling a backend endpoint after all 4 S3 PUTs succeed, but a Lambda performs the actual `PutItem`.** **Decided owner: a small, dedicated "upload confirmation" Lambda**, kept separate from [[Lambda - Presigned URL]] so that Lambda stays single-purpose (issuing presigned PUT URLs only) rather than being extended with a second responsibility. This resolution has been propagated to [[High Level Design]] §2/§3.1 and [[Lambda - Presigned URL]]'s own data-flow diagram — both now show this Lambda performing the write, not the frontend.
-
-**Second inconsistency resolved**: HLD's upload-flow diagram literally shows `jobStatus: "uploaded"` as the initial value, while §3.2/§4/§5 talk about `"failed"` and `"complete"` (lowercase, ad hoc strings) as the only other states ever mentioned. There is no single authoritative enum defined anywhere in the existing pages. §2.3 below defines one, replacing the ad hoc lowercase strings with a small, explicit enum design.
-
-### 2.3 `jobStatus` enum
-
-| Value | Meaning | Set by |
+| Key | Attribute | Type |
 |---|---|---|
-| `UPLOADED` | All 4 images confirmed present in S3; job record exists; generation not yet requested. | Upload confirmation Lambda's initial `PutItem` (see §2.2 resolution). Replaces HLD's ad hoc `"uploaded"`. |
-| `IN_PROGRESS` | [[Lambda - Bedrock Generation]] has been triggered ([[Lambda - Start Job]] passed the "all 4 images present" check). | [[Lambda - Start Job]], immediately before/after triggering [[Lambda - Bedrock Generation]] (previously: before/after starting a Step Functions execution — see architecture change note in §1). |
-| `SUCCEEDED` | PDF rendered and stored; `pdfUrl` populated. | [[Lambda - PDF Generation]], on success. Replaces HLD's ad hoc `"complete"`. |
-| `FAILED` | Bedrock invocation or PDF rendering failed; `errorMessage` populated. | **Decentralized (confirmed)** — whichever pipeline Lambda fails ([[Lambda - Start Job]] on its SQS-send compensating write, [[Lambda - Bedrock Generation]] on exhausted Bedrock/JSON-validation retries, or [[Lambda - PDF Generation]] on its own render failure) writes this transition directly, then notifies the `result` queue for [[Lambda - Send Result]] to relay over WebSocket — see §1 and §3.10. Replaces HLD's ad hoc `"failed"`. |
+| Partition key | `jobId` | String |
+| (none) | no sort key | |
 
-A job can be re-triggered from `FAILED` (or `SUCCEEDED`, if the user wants to regenerate) back to `IN_PROGRESS` by calling the generation-submit endpoint again with the same `jobId` — consistent with [[High Level Design]] §4/§5's "retry from the same UUID" design, since the uploaded images are untouched by a generation failure. No new item is created; the existing item's `jobStatus`, and later `pdfUrl`/`errorMessage`, are overwritten in place.
+**Global secondary index `connectionId-index`**: partition key `connectionId` (String). Required by [[Lambda - WebSocket Disconnect]] to find the job for a bare `connectionId`. (The earlier design concluded no GSI was needed; the implementation added this one.)
 
-## 3. Access patterns / query plans
+### 2.1 Attributes
 
-**Design rule carried through every pattern below: every access is a direct `GetItem`/`PutItem`/`UpdateItem` on the primary key (`jobId`). No `Scan` is used anywhere in the request path.** The only place a table-wide read is even discussed is periodic cleanup, and §3.6 explains why that doesn't need a `Scan` either.
+| Attribute | Type | Written by | Notes |
+|---|---|---|---|
+| `jobId` | S | [[Lambda ‐ Upload Confirmation]] (`PutItem`) | Partition key |
+| `imageUrls` | L of S | Upload Confirmation | `s3://<bucket>/uploads/<jobId>/<file>` for each uploaded image; exactly one entry (sorted by key) |
+| `jobStatus` | S | see §2.2 | `UPLOADED`, `IN_PROGRESS`, `PAINTED`, `COMPLETED`, `FAILED` |
+| `createdAt` | S | Upload Confirmation | ISO-8601 UTC |
+| `updatedAt` | S | every status writer | ISO-8601 UTC |
+| `ttl` | N | Upload Confirmation | Epoch seconds, creation time + 7 days (`JOB_TTL_SECONDS`), set once and never extended |
+| `instruction` | S | [[Lambda - Start Job]] | Optional trimmed user text; removed again if Start Job reverts the job |
+| `connectionId` | S | [[Lambda - WebSocket Connect]] (sets), [[Lambda - WebSocket Disconnect]] (removes) | Current API Gateway WebSocket connection. Absent, not empty, when none |
+| `connectedAt` | N | WebSocket Connect (sets), WebSocket Disconnect (removes) | Epoch seconds |
+| `userId` | S | WebSocket Connect | Cognito `sub`. **Not removed** on disconnect |
+| `email` | S | WebSocket Connect | Cognito `email` claim or empty string. **Not removed** on disconnect |
 
-| # | Component | Operation | Key(s) used | Notes |
-|---|---|---|---|---|
-| 3.1 | Lambda: upload confirmation (dedicated Lambda, see §2.2 resolution) | `PutItem` | `jobId` (= upload UUID) | Creates the item: `jobId`, `imageUrls`, `jobStatus = UPLOADED`, `createdAt`, `updatedAt`, `ttl`. No `connectionId`, `pdfUrl`, `errorMessage` yet — left absent, not null (see below). |
-| 3.2 | [[Lambda - Start Job]] | `GetItem` | `jobId` | Resolves `uuid → imageUrls`. Then independently verifies presence of all 4 objects in S3 (per [[High Level Design]] §4) — the DynamoDB item is the index of *what should be there*, S3 remains the source of truth for *what is actually there*. |
-| 3.3 | [[Lambda - Start Job]] | `UpdateItem` | `jobId` | Sets `jobStatus = IN_PROGRESS`, `updatedAt`, right before/after triggering [[Lambda - Bedrock Generation]]. |
-| 3.3a | [[Lambda - Bedrock Generation]] | `UpdateItem` (and conditionally `GetItem`) | `jobId` | `UpdateItem`: progress/status fields (`updatedAt`, and `jobStatus`, e.g. on completion of the Bedrock call — see that page's Open Questions on whether this Lambda or [[Lambda - PDF Generation]] owns the next status transition) as this Lambda's step 8 in its Data Flow. **Conditional `GetItem` (open question)**: only if this Lambda resolves `imageUrls` itself rather than receiving them inline from [[Lambda - Start Job]]'s trigger — not decided, see that page's Open Questions, annotated here the same way 3.4's "proposed mechanism" caveat is. |
-| 3.4 | [[Lambda - WebSocket Connect]] | `UpdateItem` | `jobId` | Sets `connectionId`, `updatedAt` on the job record identified by the `jobId` passed at connect time. **Proposed mechanism (not yet decided elsewhere)**: a query-string param on the WebSocket connect URL, since API Gateway WebSocket `$connect` has no request body — this is a new proposal introduced by this page, not a decision confirmed on [[High Level Design]] §3.2 or [[Lambda - WebSocket Connect]] yet; treat as open until one of those pages confirms it. **Not a `PutItem`** — the item must already exist (created in 3.1) by the time a WebSocket connection is opened, since connection happens after generation submission per [[High Level Design]] §3.2. |
-| 3.5 | [[Lambda - WebSocket Disconnect]] | `UpdateItem` (clear `connectionId`) | `jobId` | **Key design decision — see the GSI discussion below.** API Gateway's `$disconnect` route only reliably hands the handler the `connectionId`, not necessarily the `jobId`, unless `jobId` is explicitly stashed in the connection's context at `$connect` time. |
-| 3.6 | [[Lambda - PDF Generation]] (triggered by the `pdf_generate` SQS queue, sent by [[Lambda - Bedrock Generation]] — see architecture change note in §1) | `GetItem`, `UpdateItem` | `jobId` | `GetItem`: resolves the generation output S3 location(s) for this `jobId` (and/or `imageUrls`, if needed). `UpdateItem`, on success: sets `jobStatus = SUCCEEDED`, `pdfUrl`, `updatedAt`, written directly by this Lambda (decentralized — see §1). `UpdateItem`, on failure: sets `jobStatus = FAILED`, `errorMessage`, `updatedAt` — this Lambda owns its own failure writes, same as [[Lambda - Bedrock Generation]] does for its own. Either way, this Lambda also sends a notification to the `result` queue (see §3.10) — it does **not** delegate the DynamoDB write itself to [[Lambda - Send Result]]. |
-| 3.7 | Decentralized — each pipeline Lambda owns its own failure writes (confirmed, see §1) | `UpdateItem` | `jobId` | Sets `jobStatus = FAILED`, `errorMessage`, `updatedAt`, on a pipeline failure. [[Lambda - Start Job]] does this via its compensating write on SQS-send failure; [[Lambda - Bedrock Generation]] and [[Lambda - PDF Generation]] do this on their own unrecoverable failures. No single "failure path" component exists — this row lists the pattern, not a single owner. |
-| 3.10 | [[Lambda - Send Result]] (triggered by the `result` SQS queue) | `GetItem` (always), `UpdateItem` (only on `GoneException`) | `jobId` | `GetItem`: reads `connectionId` for this `jobId` before attempting `PostToConnection`, so it knows whether an active WebSocket connection exists. `UpdateItem`, on `GoneException` only: clears `connectionId` (`REMOVE connectionId`). **Confirmed: this Lambda never writes `jobStatus`, `errorMessage`, or `pdfUrl`** — those are written directly by the pipeline Lambda that produced the outcome (§3.3a, §3.6, this row's own trigger), before that Lambda sends its `result`-queue notification. The `result` queue and this Lambda together form a UI-only delivery channel, not a source of truth — see §1 and the note at the end of §3. |
-| 3.8 | [[Lambda - Periodic Cleanup]] | **None on this table** | n/a | Per [[High Level Design]] §2, this Lambda is an S3-lifecycle backstop only — it scans/cleans `uploads/<uuid>/` S3 objects, not DynamoDB items. See §4 below for why DynamoDB itself needs no equivalent backstop Lambda. |
+No code writes `pdfUrl`, `errorMessage` or a `SUCCEEDED` status; those belonged to the earlier PDF-centred design. The reason for a failure is carried in the SQS/WebSocket message (`message`), not stored on the item.
 
-### 3.9 The `result` queue is a notification channel, not a source of truth (confirmed)
+### 2.2 `jobStatus` values and transitions
 
-Three different SQS queues now sit in this pipeline, and it's worth being explicit about which ones carry state-bearing work vs. which one is purely advisory:
+```
+(no item) ──Upload Confirmation──▶ UPLOADED ──Start Job──▶ IN_PROGRESS ──Paint──▶ PAINTED ──Bedrock──▶ COMPLETED
+                                       ▲                        │                    │
+                                       └── Start Job revert ────┘ (SQS send failed)  │
+                                                  IN_PROGRESS ──Paint──▶ FAILED      PAINTED ──Bedrock──▶ FAILED
+```
 
-- **`bedrock_generate` queue** ([[Lambda - Start Job]] → [[Lambda - Bedrock Generation]]) and **`pdf_generate` queue** ([[Lambda - Bedrock Generation]] → [[Lambda - PDF Generation]]): these carry the actual hand-off of work between pipeline stages. A message here **must** be processed for the job to proceed — losing one stalls the job.
-- **`result` queue** ([[Lambda - Start Job]] / [[Lambda - Bedrock Generation]] / [[Lambda - PDF Generation]] → [[Lambda - Send Result]]): carries **notifications only** — live progress and final-result messages for the frontend to render over WebSocket (e.g. "images received, generating...", "PDF ready", "generation failed: ..."). **Confirmed design rule: every pipeline Lambda writes its own `jobStatus`/`errorMessage`/`pdfUrl` to this table *before* sending anything to the `result` queue**, and does so unconditionally — a failed or dropped `result`-queue send is logged and otherwise ignored, never retried by rolling back or re-attempting the DynamoDB write that already succeeded. This means DynamoDB is always the correct, authoritative record of a job's state regardless of whether any `result`-queue message was ever successfully delivered or displayed.
-- **Ordering note**: because each pipeline Lambda writes its own state independently and the `result` queue only relays notifications *about* writes that already happened, standard (non-FIFO) SQS's lack of ordering guarantee on the `result` queue is a cosmetic risk only (a progress message could in principle be displayed out of order in the UI) — it cannot corrupt DynamoDB's state, since nothing downstream of the `result` queue writes to this table except [[Lambda - Send Result]]'s narrow `connectionId`-clear-on-`GoneException` path (§3.10). FIFO (with `MessageGroupId = jobId`) is a reasonable choice if even cosmetic out-of-order progress messages are undesirable, but is not required for correctness.
+| Transition | Writer | Condition expression |
+|---|---|---|
+| (none) → `UPLOADED` | [[Lambda ‐ Upload Confirmation]] | `attribute_not_exists(jobId)` |
+| `UPLOADED` → `IN_PROGRESS` | [[Lambda - Start Job]] | `jobStatus = UPLOADED`; also sets `instruction` when given |
+| `IN_PROGRESS` → `UPLOADED` | Start Job (revert after a failed SQS send) | `jobStatus = IN_PROGRESS`; removes `instruction` if this request stored it |
+| `IN_PROGRESS` → `PAINTED` or `FAILED` | [[Lambda - Paint]] | `jobStatus = IN_PROGRESS` |
+| `PAINTED` → `COMPLETED` or `FAILED` | [[Lambda - Bedrock Generation]] | `jobStatus = PAINTED` |
 
-### 3.11 GSI analysis
+[[Lambda - Send Result]] never writes the table. Each module keeps its own `job_status.py` listing only the statuses it handles (`start_job`: `UPLOADED`, `IN_PROGRESS`; `paint`: `IN_PROGRESS`, `PAINTED`, `FAILED`; `bedrock`: `PAINTED`, `COMPLETED`, `FAILED`; `result`: `COMPLETED`, `FAILED` — the values it receives in queue messages). The `paint` Lambda raises `ValueError` if it reads a status outside its own enum.
 
-**No GSI is needed, and none is added.** Walking through the candidate access patterns that might seem to require one:
+`COMPLETED` is written *after* the result notification is sent, so briefly the client can have the result while the item still says `PAINTED`. A job in `FAILED` or `COMPLETED` cannot be restarted: Start Job only accepts `UPLOADED` (409 otherwise), so a retry after a pipeline failure currently requires a new upload and a new `jobId`.
 
-- **"Find the job for a given `connectionId`" (the $disconnect case, 3.5 above)**: this is the one pattern that looks like it needs a reverse index (`connectionId → jobId`) if `$disconnect` only receives `connectionId`. However, API Gateway WebSocket APIs let you attach an arbitrary context object at `$connect` time and DynamoDB Streams/context isn't required — the `jobId` can simply be stored in the connection's `requestContext.authorizer` claims or in the route integration's mapping template context at `$connect` time (it needs to be known at that point via some mechanism — see 3.4's "proposed mechanism" note for one candidate, a query-string param, not yet confirmed elsewhere) and is handed back to `$disconnect` by API Gateway on every subsequent event for that connection, **without needing to look it up in DynamoDB at all.** This avoids both a `Scan` and a GSI. **Recommendation: propagate `jobId` through the WebSocket connection context at `$connect` time, and have `$disconnect` read it from `event.requestContext` rather than querying the table.** This should be called out explicitly on [[Lambda - WebSocket Connect]] and [[Lambda - WebSocket Disconnect]] once those pages move past placeholder status.
-- **"Find all jobs with a given `jobStatus`" (e.g., an ops dashboard of in-flight jobs)**: no component in the current design needs this — there's no admin UI or dashboard in scope (per [[High Level Design]] §1, "no indication of... admin actors"). Not built; would be a `jobStatus`-partitioned GSI if ever needed.
-- **"Find all expired/stale items"**: not a real access pattern — this is exactly what the native TTL feature handles without any application-level query (see §4).
-- **"Find all jobs for a user"**: no user→job history requirement exists today (§1's single-table justification already covers this) — would require a `userId` GSI if added later, but nothing currently calls for it.
+## 3. Access patterns
 
-Conclusion: **the primary key alone satisfies every access pattern in the current design.** If a genuine `connectionId → jobId` lookup ever becomes unavoidable (e.g., if propagating `jobId` through connection context turns out to be impractical), add a GSI named `ConnectionIdIndex` with partition key `connectionId` and no sort key, projecting `jobId` only (`KEYS_ONLY` projection) — but this is a fallback design, not the recommended path.
+Every access is a key-based `GetItem`/`PutItem`/`UpdateItem`; the only `Query` is on the GSI. No `Scan` is used.
 
-## 4. TTL strategy
+| Component | Operation | Details |
+|---|---|---|
+| [[Lambda ‐ Upload Confirmation]] | `PutItem`, then `GetItem` on conflict | Conditional on `attribute_not_exists(jobId)`; the fallback read is consistent |
+| [[Lambda - WebSocket Connect]] | `GetItem`, `UpdateItem` | Existence check (eventually consistent), then `SET connectionId, connectedAt, userId, email` with **no** condition expression |
+| [[Lambda - Start Job]] | `GetItem` (consistent), `UpdateItem` ×1–2 | Status check; conditional move to `IN_PROGRESS`; conditional revert |
+| [[Lambda - Paint]] | `GetItem` (consistent), `UpdateItem` | Reads `jobStatus` and `instruction`; conditional write of `PAINTED`/`FAILED` |
+| [[Lambda - Bedrock Generation]] | `GetItem` (consistent), `UpdateItem` | Conditional write of `COMPLETED`/`FAILED` |
+| [[Lambda - Send Result]] | `GetItem` | Reads `connectionId` only (eventually consistent) |
+| [[Lambda - WebSocket Disconnect]] | `Query` on `connectionId-index`, `UpdateItem` | `REMOVE connectionId, connectedAt` with `attribute_exists(jobId)` |
 
-**TTL attribute**: `ttl` (Number, Unix epoch seconds — DynamoDB's required format for native TTL).
+## 4. TTL
 
-**Recommendation: the DynamoDB item's TTL is independent of both S3 lifecycle windows (24h uploads / 5-day PDFs), set to a fixed 7 days from `createdAt`, and is not touched again after the initial write.**
+`ttl` is written once at creation as `now + 7 days`. A 7-day window comfortably outlives the pipeline's runtime; whether DynamoDB TTL is enabled on that attribute is a table setting outside the repo (Needs verification). Nothing in the code depends on the item disappearing.
 
-Rationale:
+## 5. Capacity
 
-- The DynamoDB item's lifecycle is conceptually the **job's metadata lifecycle**, not either S3 object's lifecycle — conflating them would mean the *job record itself* disappears while it might still be legitimately useful (e.g., a `FAILED` job's `errorMessage`, still worth diagnosing after the 24h uploads window closes; or a `SUCCEEDED` job's `pdfUrl` reference, still meaningful as an audit trail after the PDF itself expires from the output bucket at day 5).
-- **7 days** (rather than matching 24h or 5 days exactly) is chosen because it's the longer of the two S3 windows (5 days) plus a small grace margin — this guarantees the DynamoDB item always outlives both S3 objects it references, so nothing ever points at a job record that's already gone while the underlying S3 object might still exist. If the DynamoDB item expired at the same time as (or before) the PDF output object, a user retrying a lookup in the final hours of the PDF's 5-day window could hit a missing job record for an object that still exists in S3 — a confusing, avoidable inconsistency.
-- 7 days is still short enough to keep the table from growing unbounded for a pet-project-scale system with "no SLA" (per [[High Level Design]] §4's single-region rationale, the same cost-conscious posture applies here) — there is no requirement anywhere in the existing docs for job history beyond the immediate generate-and-download window.
-- The TTL value is **set once, at the initial `PutItem` (3.1)**, as `createdAt + 7 days`, and is **not extended on retry**. A job re-triggered from `FAILED` (§2.3) re-uses the same item and the same original TTL — this is intentional: a job that's been sitting around for most of a week, even if retried, is stale enough that a hard 7-day cap from first creation is a reasonable outer bound. (If real usage shows active retries getting killed by an approaching original TTL, revisit by refreshing `ttl` on retry — but don't build that complexity preemptively.)
-
-**Interaction with the periodic cleanup Lambda**: [[Lambda - Periodic Cleanup]] is documented as an **S3-only** backstop ("Runs on an EventBridge schedule to catch any `uploads/` objects the S3 Lifecycle rule misses... Backstop only", per [[High Level Design]] §2). It does not, and should not, do anything with DynamoDB:
-
-- DynamoDB's native TTL deletion is a background process run by DynamoDB itself, not dependent on an S3 Lifecycle rule's correct configuration the way the uploads bucket's 24h expiry is — there's no equivalent "rule misconfiguration" risk class to backstop against.
-- DynamoDB TTL deletions are typically processed within 48 hours of expiry (per AWS's documented best-effort SLA for TTL), which is more than adequate slack for a job-metadata table with no read pattern depending on sub-48h precision.
-- Do **not** add DynamoDB scanning/deletion logic to the periodic cleanup Lambda. The one legitimate reason to ever touch DynamoDB from a cleanup job would be to react to expiring items (e.g., via DynamoDB Streams on `REMOVE` events for TTL-driven deletes) if some downstream action needed to fire on job-record expiry — no such action exists in this design (job expiry doesn't need to trigger any S3 cleanup, since S3's own lifecycle rules on both buckets are already independent and self-sufficient). Keep the two cleanup mechanisms (S3 Lifecycle + backstop Lambda for S3; native TTL for DynamoDB) fully decoupled, matching how [[High Level Design]] §4 already keeps the two S3 bucket lifecycle policies (24h vs. 5-day) decoupled from each other.
-
-**On `connectionId` absence vs. null**: when clearing `connectionId` (3.5, 3.6), use `REMOVE connectionId` in the `UpdateItem` expression rather than setting it to `null` or `""`. An absent attribute is cheaper to store, avoids "is this an empty string or actually cleared?" ambiguity in application code, and makes a future `ConnectionIdIndex` GSI (§3) correctly exclude cleared connections automatically, since DynamoDB GSIs never project items missing the GSI's key attribute.
-
-## 5. Capacity / billing mode
-
-**On-demand (pay-per-request) capacity mode — confirmed, matching [[High Level Design]] §4's existing recommendation.**
-
-Justification for this project specifically:
-
-- Traffic is inherently spiky and low-volume: a pet project with "no SLA and no real user base" (per [[High Level Design]] §4/§5) generating at most a handful of jobs per day/week in its current form. Provisioned capacity would require either guessing a minimum RCU/WCU (paying for idle capacity most of the time) or building auto-scaling policies that add operational complexity with no corresponding benefit at this scale.
-- Every access pattern in §3 is a single-item `GetItem`/`PutItem`/`UpdateItem` — there's no bulk write/read workload (e.g., no batch import) where provisioned + reserved capacity would meaningfully undercut on-demand pricing.
-- On-demand keeps idle cost at exactly zero between jobs, which is consistent with the same cost-driven, right-sized posture already applied elsewhere in this design (single-region, S3 presigned URLs instead of CloudFront, serverless-first Lambda/Step Functions throughout).
-- Revisit only if sustained, predictable high-volume traffic ever materializes (i.e., this project outgrows "pet project" scale) — provisioned + auto-scaling becomes cost-competitive only well beyond current requirements, and switching later is a non-disruptive, in-place billing-mode change in DynamoDB, not a migration.
+Not defined in the repo. The access pattern (single-item operations, spiky low volume) fits on-demand billing, which earlier design notes stated as the intent — Needs verification against the real table.
 
 ## 6. Related Pages
 
-- [[High Level Design]] — overall architecture; §2, §4, §5 introduce this table at a high level and defer schema detail here
-- [[Lambda - Start Job]] — reads `imageUrls` by `jobId`, writes `jobStatus = IN_PROGRESS` (and its own `FAILED` compensating write), hands off to [[Lambda - Bedrock Generation]] via the `bedrock_generate` queue
-- [[Lambda - Bedrock Generation]] — calls Bedrock and writes result JSON/images to a separate output bucket; writes its own `jobStatus`/`errorMessage` directly; hands off to [[Lambda - PDF Generation]] via the `pdf_generate` queue
-- [[Lambda - PDF Generation]] — writes `jobStatus = SUCCEEDED`/`FAILED`, `pdfUrl`, `errorMessage` directly; triggered by the `pdf_generate` queue rather than an S3 event or Step Functions state input
-- [[Lambda - Send Result]] — consumes the `result` queue; relays progress/failure notifications over WebSocket; the **only** writer that touches `connectionId` outside of Connect/Disconnect (clears it on `GoneException`) — does not write `jobStatus`/`errorMessage`/`pdfUrl` (see §3.10)
-- [[Lambda - WebSocket Connect]] — writes `connectionId` by `jobId`
-- [[Lambda - WebSocket Disconnect]] — clears `connectionId`; see §3's GSI analysis for how it resolves `jobId` from a bare `connectionId`
-- [[Lambda - Periodic Cleanup]] — S3-only backstop; explicitly does not touch this table (see §4)
-- [[Lambdas]] — Lambda function index
-- [[S3 Bucket Specification]] — the S3 buckets referenced by `imageUrls` and `pdfUrl`
-- [[Home]] — project overview and current status
+- [[High Level Design]] — architecture
+- [[Lambda ‐ Upload Confirmation]], [[Lambda - Start Job]], [[Lambda - Paint]], [[Lambda - Bedrock Generation]] — status writers
+- [[Lambda - WebSocket Connect]], [[Lambda - WebSocket Disconnect]], [[Lambda - Send Result]] — connection attributes and the GSI
+- [[SQS Queue Specification]] — messages that carry job outcomes to the client
+- [[S3 Bucket Specification]] — objects referenced by `imageUrls`
+- [[Lambdas]] — Lambda index
+- [[Home]] — project overview

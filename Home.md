@@ -1,78 +1,58 @@
-![alt](url)# Miniature AI Guide — Wiki
+# Miniature AI Guide — Wiki
 
-AI-powered tool that generates painting guides for miniature models. Users upload 4 reference images; the system produces a structured step-by-step PDF painting plan using generative AI. Built on AWS serverless architecture.
+AI-powered tool that helps painters colour miniature models. A user uploads one reference image of a miniature; the system generates a painted version of it with OpenAI, asks Amazon Bedrock to identify the colours used, matches them to the nearest Vallejo paints, and pushes the result (painted image plus colour list) back to the browser over a WebSocket. Built on AWS serverless architecture.
 
-Documentation for this project is kept here in the wiki instead of Confluence — all development context (architecture, decisions, planning) should live in these pages, alongside [Issues](../../issues) for task tracking.
+Documentation for this project is kept here in the wiki instead of Confluence — architecture, decisions and per-module detail live in these pages, alongside [Issues](../../issues) for task tracking. Each backend module in the main repo also has its own `README.md` with environment variables and request/response shapes; where a wiki page and a module README disagree, the code (`handler.py`) is the source of truth.
 
-## Architecture (planned)
-
-```
-                 ┌──────────────┐
-                 │   Frontend   │
-                 │ (S3 hosting) │
-                 └──────┬───────┘
-                        │
-                        │
-         ┌──────────────┼──────────────┐
-         │                             │
-
-UPLOAD FLOW                    GENERATION FLOW
-
-         ▼                             ▼
-API Gateway + Cognito        API Gateway + Cognito
-         │                             │
-         ▼                             ▼
-Lambda: presigned URL        Lambda: start job
-         │                             │
-         ▼                             ▼
-   S3 (upload images)        Lambda: Bedrock generation
-                                         │  calls Bedrock AI, uploads result
-                                         │  images + JSON to a separate
-                                         │  output bucket under <uuid>/
-                                         ▼
-                              S3 (Bedrock generation output)
-                                         │
-                                         ▼
-                              Lambda: PDF generation
-                                         │
-                                         ▼
-                                    S3 (PDF output)
-```
-![alt](url)
-
-**Architecture change**: this pipeline previously used a Step Functions workflow to orchestrate a Bedrock AI step, a "Validate JSON" step, and a PDF Lambda step. That orchestration has been removed in favor of the single Bedrock-generation Lambda shown above — see [[High Level Design]] and [[Lambda - Bedrock Generation]] for the current design and open questions.
-
-## Planned repository structure
+## Architecture (as built)
 
 ```
-miniature-ai-guide/
-│
-├── frontend/
-├── backend/
-│   ├── lambda/
-│   ├── services/
-│   └── step_functions/
-│
-├── infra/
-│   ├── terraform/ (или cdk)
-│
-├── docs/
-│   ├── architecture.md
-│   ├── api.md
-│   ├── workflow.md
-│
-└── README.md
+Frontend (S3 static hosting, Cognito Hosted UI login)
+  │
+  ├─ POST /upload-urls               → Lambda: Presigned URL        1 presigned S3 PUT URL (uploads/<jobId>/)
+  ├─ browser PUT                     → S3 uploads bucket
+  ├─ PUT  /jobs                      → Lambda: Upload Confirmation  checks exactly 1 image, creates job (UPLOADED)
+  ├─ WebSocket $connect              → Lambda: WebSocket Connect    validates Cognito JWT + job, stores connectionId
+  └─ POST /jobs/{jobId}/instruction  → Lambda: Start Job            UPLOADED → IN_PROGRESS, sends SQS message
+                                           │
+                                           ▼  paint queue  {jobId}
+                                      Lambda: Paint                 OpenAI paints the image → PAINTED
+                                           │                        (failure: FAILED + message to result queue)
+                                           ▼  guide-creation queue  {jobId}
+                                      Lambda: Bedrock Generation    Bedrock extracts colour list → COMPLETED
+                                           │                        (writes result.json, sends COMPLETED)
+                                           ▼  result queue  {jobId, status}
+                                      Lambda: Send Result           Vallejo matching, presigned URLs,
+                                                                    pushes result over WebSocket
+  WebSocket $disconnect              → Lambda: WebSocket Disconnect removes connection metadata
 ```
+
+Job state lives in one DynamoDB table (`UPLOADED` → `IN_PROGRESS` → `PAINTED` → `COMPLETED`, or `FAILED`) — see [[Data Model]]. Stages are connected by SQS queues — see [[SQS Queue Specification]]. A `docs/Architecture design.drawio` diagram in the main repo still shows an earlier, wider plan (it includes a PDF-generation stage and a `bedrock_generate` queue that do not exist in the code).
 
 ## Current status
 
-The repo is early-stage: only the upload-URL Lambda (`backend/lambda_upload`) is implemented. Other pieces (frontend, start-job Lambda, Bedrock generation Lambda, PDF Lambda, infra-as-code) do not exist yet.
+All Lambdas in the table below except PDF Generation and Periodic Cleanup are implemented in the main repo (`backend/<module>/`) and have a deploy workflow (see [[CI-CD]]). The previous design (Step Functions orchestration, 4 reference images, a PDF painting guide as the deliverable, `pdf_generate` queue) is **not** what the code does today: the pipeline takes **one** image and delivers a painted image plus a Vallejo colour list. PDF generation and the periodic S3 cleanup remain planned, with no code. Infrastructure (API Gateway, Cognito, S3, DynamoDB, SQS, Secrets Manager) is not defined in the repository.
 
 ## Pages
 
-- [[High Level Design]] — detailed architecture: components, data flow, design trade-offs, and open risks
-- [[Data Model]] — DynamoDB table schema, access patterns, TTL strategy, and billing mode
-- [[Lambdas]] — Lambda function index, one page per Lambda (implemented and planned)
-- [[S3 Bucket Specification]] — all S3 buckets used in the project: purpose, access control, lifecycle policies, and cross-bucket data flow
-- [[API contract]] — api contract
-- *Backend* — planned page, not yet created; will hold per-module docs for non-Lambda backend pieces once written.
+- [[High Level Design]] — components, data flow, design considerations, known gaps
+- [[API Contract]] — REST endpoints, WebSocket connect URL and message shapes
+- [[Data Model]] — DynamoDB table: attributes, status values and transitions, access patterns, GSI
+- [[S3 Bucket Specification]] — all buckets, key layout, readers/writers, CORS, lifecycle
+- [[SQS Queue Specification]] — the three queues, message shapes, producers and consumers
+- [[Lambdas]] — Lambda index with one page per Lambda
+- [[Frontend]] — the Vite web app: flow, environment variables, modules
+- [[CI-CD]] — GitHub Actions workflows (PR tests, per-Lambda deploy, frontend deploy)
+
+### Lambda pages
+
+- [[Lambda - Presigned URL]] — `backend/lambda_upload`
+- [[Lambda ‐ Upload Confirmation]] — `backend/upload-confirmation`
+- [[Lambda - WebSocket Connect]] — `backend/open_connection`
+- [[Lambda - WebSocket Disconnect]] — `backend/close_connection`
+- [[Lambda - Start Job]] — `backend/start_job`
+- [[Lambda - Paint]] — `backend/paint`
+- [[Lambda - Bedrock Generation]] — `backend/bedrock`
+- [[Lambda - Send Result]] — `backend/result`
+- [[Lambda - PDF Generation]] — planned, not implemented
+- [[Lambda - Periodic Cleanup]] — planned, not implemented

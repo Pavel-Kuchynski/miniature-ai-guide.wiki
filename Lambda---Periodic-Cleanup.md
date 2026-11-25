@@ -1,17 +1,19 @@
 # Lambda: Periodic Cleanup (S3 lifecycle backstop)
 
-**Status: Planned** — not yet built. See [[Lambdas]] for the full Lambda index and [[High Level Design]] §2/§4 for current design detail on this component.
+**Status: Planned — not implemented.** There is no `backend/` module or workflow for this Lambda. See [[Lambdas]] for the index and [[High Level Design]] for context.
 
-## Purpose (per [[High Level Design]])
+## Purpose (planned)
 
-Runs on an EventBridge schedule to catch any `uploads/` objects the S3 Lifecycle rule misses (clock skew, rule misconfiguration, objects written just before a rule change). Backstop only — the primary expiry mechanism is the S3 Lifecycle policy itself. Cleans up objects written by [[Lambda - Presigned URL]] under `uploads/<uuid>/`.
+A backstop for S3 expiry: on an EventBridge schedule, remove `uploads/<uuid>/` objects (written via [[Lambda - Presigned URL]]) that an S3 Lifecycle rule missed. The primary expiry mechanism would be the Lifecycle rule itself on the uploads bucket. An earlier design note put the uploads expiry at 24 hours; no bucket configuration is stored in this repository, so whether any rule is actually in place is Needs verification ([[S3 Bucket Specification]]).
 
-*This page is a placeholder. Fill in with implementation-level detail (schedule expression, deletion logic, IAM role) once this Lambda is built — mirror the structure of [[Lambda - Presigned URL]].*
+Nothing in the code deletes uploaded images, painted images or result files today. Job items in DynamoDB carry a `ttl` attribute (creation time + 7 days, see [[Data Model]]) and are expected to expire through DynamoDB's native TTL, not through this Lambda.
+
+*This page stays a placeholder until the Lambda is built; add the schedule expression, deletion logic and IAM role then.*
 
 ## Related Pages
 
-- [[Lambda - Presigned URL]] — the implemented Lambda whose uploaded objects this backstop cleans up
-- [[Lambdas]] — Lambda function index
-- [[High Level Design]] — full architecture, data flow, and cross-cutting design trade-offs
-- [[S3 Bucket Specification]] — the uploads bucket's 24h lifecycle policy this Lambda backstops
-- [[Home]] — project overview and current status
+- [[Lambda - Presigned URL]] — writes the uploads this backstop would clean up
+- [[Lambdas]] — Lambda index
+- [[High Level Design]] — architecture
+- [[S3 Bucket Specification]] — bucket layout and lifecycle status
+- [[Home]] — project overview
