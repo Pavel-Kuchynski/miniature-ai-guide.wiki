@@ -8,7 +8,7 @@ The web app in `frontend/` of the main repo: vanilla JavaScript (ES modules), HT
 2. Select **one** image (JPEG, PNG, WebP or GIF, at most 15 MB; `validation.js`) and optionally write free-text "wishes" (up to 1000 characters) that are sent as the job `instruction`.
 3. *Upload image*: the app requests one presigned URL, `PUT`s the file straight to S3 with a progress bar, and shows a *Generate Instruction* button.
 4. *Generate Instruction* runs three steps in order: `PUT /jobs` (create the job), open the status WebSocket (non-fatal if it fails), `POST /jobs/{jobId}/instruction` (start generation). Listening starts before the start call, so a fast result is not missed.
-5. When a result message for the job arrives, the app downloads the painted image and the colour list from the presigned URLs and shows them (image zoom, palette with Vallejo reference and name, and a quantity per paint). A failure message shows "Generation failed: …". The socket is closed after the first terminal message. *Start over* resets the view.
+5. Results arrive in two steps. On the first message (`PAINTED`) the app downloads only the painted image from the presigned URL and shows it (image zoom works) with the info message "Image is ready. Analysing colours…", while the socket stays open. On `COMPLETED` it downloads the colour list and adds the palette (Vallejo reference and name, and a quantity per paint) under the image, which is not downloaded again; then the socket is closed. If no `PAINTED` message came first, `COMPLETED` loads both. A `PAINTED` that is late, duplicated, for another job or after *Start over* is ignored. A failure message shows "Generation failed: …", keeps an image that is already shown and closes the socket. *Start over* resets the view.
 
 ## Modules (`frontend/src/`)
 
@@ -18,7 +18,7 @@ The web app in `frontend/` of the main repo: vanilla JavaScript (ES modules), HT
 | `auth.js`, `authView.js` | Cognito Hosted UI sign-in/out via Amplify; `getIdToken()` supplies the **ID token** used as the Bearer token. The user pool, app client and Hosted UI domain are constants in `auth.js`, not environment variables |
 | `api.js` | `requestUploadUrls`, `createJob`, `requestInstructionGeneration`, plus result downloads (`fetchResultImage`, `fetchResultColors`); all `fetch` calls are isolated here |
 | `uploadClient.js` | `PUT` to the presigned URL via `XMLHttpRequest` (for progress); sends the file's own `Content-Type`, which must match the signed one |
-| `websocketClient.js` | Opens `<VITE_WS_BASE_URL>?jobId=…&token=…` (10 s timeout), validates result messages (`parseResultMessage`), closes the socket |
+| `websocketClient.js` | Opens `<VITE_WS_BASE_URL>?jobId=…&token=…` (10 s timeout), validates result messages (`parseResultMessage`: `PAINTED` needs `imageUrl`, `COMPLETED` needs `resultUrl` and `imageUrl`), closes the socket |
 | `uploadView.js` | The single view: state machine for select / upload / generate / result |
 | `validation.js` | File count (exactly 1), type and size checks |
 

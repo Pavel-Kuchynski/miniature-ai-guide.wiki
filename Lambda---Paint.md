@@ -4,7 +4,7 @@
 
 ## Purpose
 
-Generates the painted version of the reference image with OpenAI and stores it in S3. Triggered by SQS ([[Lambda - Start Job]] sends `{"jobId": "<uuid>"}` to the paint queue). On success it moves the job to `PAINTED` and notifies the guide-creation queue that [[Lambda - Bedrock Generation]] consumes.
+Generates the painted version of the reference image with OpenAI and stores it in S3. Triggered by SQS ([[Lambda - Start Job]] sends `{"jobId": "<uuid>"}` to the paint queue). On success it moves the job to `PAINTED`, notifies the guide-creation queue that [[Lambda - Bedrock Generation]] consumes, and then sends a best-effort "image ready" message (`{"jobId", "status": "PAINTED"}`) to the result queue so the client can show the painted image before the colours are ready.
 
 ## Flow
 
@@ -16,6 +16,9 @@ Generates the painted version of the reference image with OpenAI and stores it i
 6. `upload_painted_images`: for each image the Lambda signs a presigned PUT URL (5-minute expiry, `Content-Type: image/png`) for `painted_images/<jobId>/image_<n>.png` in `PAINT_BUCKET_NAME` and uploads the bytes to it with `urllib` (60 s timeout). With one image the key is `painted_images/<jobId>/image_0.png`.
 7. `update_job_status(PAINTED)`: conditional on `jobStatus = IN_PROGRESS`.
 8. `notify_guide_creation`: `SendMessage` to `GUIDE_CREATION_QUEUE_URL`, body `{"jobId": "<uuid>"}`.
+9. `notify_result_image_ready` (called through a best-effort wrapper, only after step 8 succeeded): `SendMessage` to `RESULT_QUEUE_URL`, body `{"jobId": "<uuid>", "status": "PAINTED"}`. [[Lambda - Send Result]] turns it into a WebSocket push with the painted image URL. The guide message is sent first, so Bedrock is never delayed by this send.
+
+A redelivery of a job that is already `PAINTED` skips painting and the status write and repeats steps 8 and 9, so the client can receive the image-ready message more than once.
 
 **OpenAI key**: read from Secrets Manager (JSON secret with an `OPENAI_API_KEY` field), cached in memory per secret name for 300 s. If OpenAI answers `AuthenticationError` or `PermissionDeniedError`, the key is re-read bypassing the cache and the request is retried **once**. The client uses a 120 s timeout and 2 SDK retries (worst case about 6 minutes plus backoff, so the Lambda timeout must be larger — set in infrastructure, not in the repo).
 
@@ -23,7 +26,8 @@ Generates the painted version of the reference image with OpenAI and stores it i
 
 - Any exception in steps 3–6: the job is set to `FAILED` (conditional on `IN_PROGRESS`), then `{"jobId", "status": "FAILED", "message": "Painting failed: <ExceptionClassName>"}` is sent to `RESULT_QUEUE_URL` (class name only — raw messages can echo secrets), and the handler **returns without raising** (the SQS message is consumed). Failed writes or sends here are logged and swallowed.
 - If the `PAINTED` write fails, the error is logged, no notification is sent, the job is **not** set to `FAILED`, and the handler returns (the job stays `IN_PROGRESS`; the client is not notified).
-- If the guide-creation notification fails, the error is logged and the handler returns (the job stays `PAINTED`; nothing downstream runs and the client is not notified).
+- If the guide-creation notification fails, the error is logged and no image-ready message is sent. A transient SQS error is re-raised, so SQS retries and the job stays `PAINTED`. A permanent error (non-existent queue, access denied) sets the job to `FAILED` (from `PAINTED`), sends the `FAILED` message to the result queue and returns without raising.
+- If the image-ready send fails (including a missing `RESULT_QUEUE_URL`), it is logged at stage `notify_image_ready_error` and swallowed: the handler never raises for it, because a retry would re-send the guide message and could start a second Bedrock run. The client then sees the painted image only with the final `COMPLETED` message.
 
 ## Environment variables
 
@@ -34,7 +38,7 @@ Generates the painted version of the reference image with OpenAI and stores it i
 | `PAINT_BUCKET_NAME` | yes | Bucket for `painted_images/<jobId>/…` |
 | `JOBS_TABLE_NAME` | yes | DynamoDB jobs table |
 | `GUIDE_CREATION_QUEUE_URL` | yes | Queue notified on success (consumed by [[Lambda - Bedrock Generation]]) |
-| `RESULT_QUEUE_URL` | yes | Queue that receives the `FAILED` message |
+| `RESULT_QUEUE_URL` | yes | Queue that receives the image-ready (`PAINTED`) message on success and the `FAILED` message on failure |
 | `OPENAI_API_KEY_SECRET_NAME` | no | Secrets Manager secret id, default `miniature-guide/openai/api-key` |
 | `OPENAI_MODEL` | no | Image model, default `gpt-image-1` |
 
@@ -52,7 +56,7 @@ From `backend/paint/`: `pip install -r requirements.txt -r requirements-dev.txt`
 
 - [[Lambda - Start Job]] — producer of the paint queue message
 - [[Lambda - Bedrock Generation]] — next stage, consumes the guide-creation queue
-- [[Lambda - Send Result]] — relays the `FAILED` message to the client
+- [[Lambda - Send Result]] — relays the image-ready and `FAILED` messages to the client
 - [[SQS Queue Specification]] — queue overview
 - [[S3 Bucket Specification]] — `painted_images/<jobId>/image_0.png`
 - [[Data Model]] — `PAINTED` and `FAILED`

@@ -69,9 +69,21 @@ Despite the path (`/instruction`), the call starts the whole generation pipeline
 
 ## 5. Result messages (WebSocket, server to client)
 
-Sent by [[Lambda - Send Result]] to the connection stored for the job. There are no client-to-server messages.
+Sent by [[Lambda - Send Result]] to the connection stored for the job. There are no client-to-server messages. A job normally produces two pushes: `PAINTED` (the painted image, as soon as [[Lambda - Paint]] has finished) and later `COMPLETED` (the colour list) or `FAILED`.
 
-Success:
+Image ready (first push):
+
+```json
+{
+  "jobId": "<uuid>",
+  "status": "PAINTED",
+  "imageUrl": "<presigned GET url for image_0.png>"
+}
+```
+
+This message carries no `resultUrl`: the colours are not ready yet. The client keeps the WebSocket open after it. The queue behind it is a standard queue, so a `PAINTED` message can arrive twice or after `COMPLETED`; the client must ignore it then.
+
+Success (second push, also carries the image URL again):
 
 ```json
 {
@@ -82,9 +94,9 @@ Success:
 }
 ```
 
-Failure or any other status: `{ "jobId": "<uuid>", "status": "FAILED", "message": "<reason>" }` where `message` is optional. Reasons currently produced: `Painting failed: <ExceptionClassName>` (from [[Lambda - Paint]]) and `Result failed: ValueError` (from the result Lambda when the result data is invalid). A failure inside [[Lambda - Bedrock Generation]] does **not** produce a message.
+Failure: `{ "jobId": "<uuid>", "status": "FAILED", "message": "<reason>" }` where `message` is optional. Reasons currently produced: `Painting failed: <ExceptionClassName>` (from [[Lambda - Paint]]), `Guide generation failed: <ExceptionClassName>` (from [[Lambda - Bedrock Generation]]) and `Result failed: ValueError` (from the result Lambda when the result data is invalid). A `FAILED` message can follow a `PAINTED` message (for example when Bedrock fails); the client keeps the already shown image and shows the error. The client should treat every status other than `PAINTED` and `COMPLETED` as a failure.
 
-Both presigned URLs are valid for one hour. The browser downloads the image directly from S3 (the paint bucket needs a CORS rule allowing `GET` from the site's origin; see [[S3 Bucket Specification]]).
+All presigned URLs are valid for one hour. The browser downloads the image directly from S3 (the paint bucket needs a CORS rule allowing `GET` from the site's origin; see [[S3 Bucket Specification]]).
 
 `result_vallejo.json` (downloaded from `resultUrl`):
 

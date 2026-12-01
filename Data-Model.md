@@ -50,7 +50,9 @@ No code writes `pdfUrl`, `errorMessage` or a `SUCCEEDED` status; those belonged 
 | `IN_PROGRESS` → `PAINTED` or `FAILED` | [[Lambda - Paint]] | `jobStatus = IN_PROGRESS` |
 | `PAINTED` → `COMPLETED` or `FAILED` | [[Lambda - Bedrock Generation]] | `jobStatus = PAINTED` |
 
-[[Lambda - Send Result]] never writes the table. Each module keeps its own `job_status.py` listing only the statuses it handles (`start_job`: `UPLOADED`, `IN_PROGRESS`; `paint`: `IN_PROGRESS`, `PAINTED`, `FAILED`; `bedrock`: `PAINTED`, `COMPLETED`, `FAILED`; `result`: `COMPLETED`, `FAILED` — the values it receives in queue messages). The `paint` Lambda raises `ValueError` if it reads a status outside its own enum.
+[[Lambda - Send Result]] never writes the table. Each module keeps its own `job_status.py` listing only the statuses it handles (`start_job`: `UPLOADED`, `IN_PROGRESS`; `paint`: `IN_PROGRESS`, `PAINTED`, `FAILED`; `bedrock`: `PAINTED`, `COMPLETED`, `FAILED`; `result`: `PAINTED`, `COMPLETED`, `FAILED` — the values it receives in queue messages). The `paint` Lambda raises `ValueError` if it reads a status outside its own enum.
+
+`PAINTED` is also the `status` of the "image ready" message that [[Lambda - Paint]] sends to the result queue after the `PAINTED` write and the guide-creation message; it is not a new job status, and the job stays `PAINTED` until Bedrock writes `COMPLETED`.
 
 `COMPLETED` is written *after* the result notification is sent, so briefly the client can have the result while the item still says `PAINTED`. A job in `FAILED` or `COMPLETED` cannot be restarted: Start Job only accepts `UPLOADED` (409 otherwise), so a retry after a pipeline failure currently requires a new upload and a new `jobId`.
 
