@@ -72,7 +72,18 @@ A normal return acknowledges the message, including when the handler reports a f
 
 ## 5. Observability
 
-`MonitoringStack` creates CloudWatch alarms for visible messages on each DLQ, age of the oldest paint message, and errors and throttles on each pipeline Lambda. The alarms have no notification actions. Use `jobId` and `stage` in the Lambda logs to trace a job.
+[MonitoringStack](https://github.com/Pavel-Kuchynski/miniature-ai-guide/blob/main/infra/monitoring_stack.py) defines **10 CloudWatch alarms**. Each row below has one alarm per listed queue or function.
+
+| Count | Resource | Metric | Alarm condition |
+|---|---|---|---|
+| 3 | Paint, guide-creation and result DLQs | `ApproximateNumberOfMessagesVisible` | Maximum of at least 1 visible message in 1 minute |
+| 3 | Paint, Bedrock and Send Result Lambdas | `Errors` | At least 1 error in 5 minutes |
+| 3 | Paint, Bedrock and Send Result Lambdas | `Throttles` | At least 1 throttle in 5 minutes |
+| 1 | Paint queue | `ApproximateAgeOfOldestMessage` | Maximum age over 5 minutes exceeds 1800 seconds (30 minutes) |
+
+Each alarm evaluates one period. Missing data counts as non-breaching.
+
+**No actions are configured.** Check alarm states in CloudWatch and use `jobId` and `stage` in the Lambda logs to trace a job. [Issue #130](https://github.com/Pavel-Kuchynski/miniature-ai-guide/issues/130) tracks email notifications through SNS.
 
 ## 6. Related Pages
 
