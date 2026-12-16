@@ -1,8 +1,8 @@
 # API Contract
 
-Endpoints the frontend calls, verified against `frontend/src/api.js`, `frontend/src/websocketClient.js` and the Lambda handlers. The API Gateway configuration itself (routes, authorizer, CORS, stage) is not stored in the repo, so route paths are taken from the client code and the module READMEs.
+`infra/api_stack.py` defines the HTTP routes, JWT authorizer, stage and CORS. `infra/websocket_api_stack.py` defines the WebSocket routes. See [[CI-CD]] for how the frontend receives both endpoints.
 
-**Base URL**: `VITE_API_BASE_URL`, the Invoke URL of the API Gateway stage including the stage path (for example `https://<api-id>.execute-api.eu-central-1.amazonaws.com/<stage>`). **Auth**: every REST call sends `Authorization: Bearer <Cognito ID token>` (the ID token, not the access token — the Cognito User Pool authorizer rejects the access token with 401). Error bodies differ per Lambda (see below); the frontend shows the `error` field of the body, or a generic message when the body has none.
+The browser uses `VITE_API_BASE_URL` for the HTTP API and sends `Authorization: Bearer <Cognito ID token>` on each request.
 
 ## 1. Request upload URL
 
@@ -39,8 +39,9 @@ Handled by [[Lambda - Presigned URL]].
 Handled by [[Lambda ‐ Upload Confirmation]].
 
 - `PUT /jobs`, `Content-Type: application/json`, body `{ "jobId": "<uuid>" }`
-- 201 (created) or 200 (already confirmed): `{ "jobId": "<uuid>", "jobStatus": "UPLOADED" }`
-- 400 `{ "error": "InvalidRequest", "message": "jobId is required" }`
+- 201 on creation with `jobStatus` set to `UPLOADED`. A duplicate confirmation by the owner returns 200 with the stored status.
+- 401 for a missing identity, 404 for a duplicate belonging to another user.
+- 400 `InvalidRequest` for a missing or non-canonical UUID.
 - 422 `{ "error": "MissingImages", "message": "Expected 1 image, found N", "imageCount": N }`
 - 500 `{ "error": "InternalError", "message": "..." }`
 
@@ -48,8 +49,8 @@ Handled by [[Lambda ‐ Upload Confirmation]].
 
 Handled by [[Lambda - WebSocket Connect]] (`$connect`) and [[Lambda - WebSocket Disconnect]] (`$disconnect`).
 
-- URL: `<VITE_WS_BASE_URL>?jobId=<jobId>&token=<Cognito ID token>` (`wss://<api-id>.execute-api.<region>.amazonaws.com/<stage>`). The job must already exist (step 2).
-- The handshake is rejected when `$connect` returns a non-200 status: 400 (missing `jobId`/connection id), 401 (missing, invalid or expired token), 404 (`jobId does not exist`), 500. The browser client gives up after 10 s.
+- URL: `<VITE_WS_BASE_URL>?jobId=<jobId>&token=<Cognito ID token>&accessToken=<Cognito access token>` (`wss://<api-id>.execute-api.<region>.amazonaws.com/<stage>`). The job must already exist (step 2).
+- The browser sends tokens from the same session. The handler checks `at_hash` when present. A failed handshake can return 400 for invalid input, 401 for invalid credentials, 404 for a missing or unowned job, 500 for configuration or database errors and 503 for a JWKS fetch failure.
 - The frontend opens the socket after step 2 and before step 4, so a fast result cannot be missed. A failed connect is non-fatal to the flow, but then the result will never reach the browser.
 
 ## 4. Start the job
@@ -57,10 +58,10 @@ Handled by [[Lambda - WebSocket Connect]] (`$connect`) and [[Lambda - WebSocket 
 Handled by [[Lambda - Start Job]].
 
 - `POST /jobs/{jobId}/instruction`, `Content-Type: application/json`
-- Body (optional): `{ "instruction": "Paint the cloak red" }` — free text, up to 1000 characters in the UI; blank values are ignored.
+- Body (optional): `{ "instruction": "Paint the cloak red" }` — free text, up to 500 characters in the UI; blank values are ignored.
 - 200: `{ "jobId": "<uuid>", "jobStatus": "IN_PROGRESS" }`
-- 400 `InvalidRequest` (messages: `jobId is required`, `Request body must be valid JSON`, `Request body must be a JSON object`, `instruction must be a string`)
-- 404 `{ "error": "NotFound", "message": "jobId does not exist" }`
+- 400 `InvalidRequest` (messages: `jobId is required`, `jobId must be a canonical UUID`, `Request body must be valid JSON`, `Request body must be a JSON object`, `instruction must be a string`)
+- 401 for a missing identity, 404 for a job that is missing or belongs to another user.
 - 409 `{ "error": "Conflict", "message": "jobId is already in progress or completed" }`
 - 422 `{ "error": "InvalidImageCount", "message": "Exactly 1 image is required for jobId <id>", "imageCount": N }`
 - 500 `{ "error": "InternalError", "message": "<fixed text>" }`

@@ -4,24 +4,24 @@
 
 ## Purpose
 
-The pipeline's single delivery point to the browser. Triggered by the result SQS queue ([[Lambda - Paint]] sends `PAINTED` when the painted image is ready and `FAILED` on failure; [[Lambda - Bedrock Generation]] sends `COMPLETED`). A job therefore produces two pushes: the painted image first (`PAINTED`), so the user does not wait for Bedrock, then the colour list (`COMPLETED`). For a `PAINTED` message it only presigns the painted image. For a completed job it enriches the Bedrock colour list with the nearest **Vallejo paints**, groups colours that resolve to the same paint (with a `quantity`), creates presigned download URLs, and pushes the outcome to the client over the API Gateway WebSocket management API.
+The pipeline's single delivery point to the browser. Triggered by the result SQS queue ([[Lambda - Paint]] sends `PAINTED` when the painted image is ready and `FAILED` on failure; [[Lambda - Bedrock Generation]] sends `COMPLETED` or `FAILED`). A successful job normally produces two pushes: the painted image first (`PAINTED`), so the user does not wait for Bedrock, then the colour list (`COMPLETED`). For a `PAINTED` message it only presigns the painted image. For a completed job it enriches the Bedrock colour list with the nearest **Vallejo paints**, groups colours that resolve to the same paint (with a `quantity`), creates presigned download URLs, and pushes the outcome to the client over the API Gateway WebSocket management API.
 
-**Design rule (unchanged from the earlier design)**: this Lambda is not a source of truth. It **never writes DynamoDB** — the producing Lambdas write `jobStatus` first. The earlier design had it clear `connectionId` on `GoneException`; the code does not (a gone connection is logged and the message acknowledged).
+Send Result reads the job connection and uses the status in the message. Bedrock sends `COMPLETED` before updating DynamoDB. Send Result never writes the table, even if the connection has gone away.
 
 ## Flow
 
-1. `parse_message`: `Records[0].body` must be a JSON object with non-blank string `jobId` and `status` (one of `PAINTED`, `COMPLETED`, `FAILED`); an optional string `message` is the failure reason. Anything else, including any other status: `ValueError` (DLQ). Only the first record of a batch is processed (use batch size 1).
-2. `get_connection_id`: `GetItem` (default, eventually consistent read) on the jobs table. Unknown job: `ValueError` (DLQ). No `connectionId` (client never connected or already disconnected): warning, **message acknowledged, result dropped** — there is no other delivery path.
+1. `parse_message`: `Records[0].body` must be a JSON object with non-blank string `jobId` and `status` (one of `PAINTED`, `COMPLETED`, `FAILED`); an optional string `message` is the failure reason. Invalid messages raise `ValueError`. Each invocation receives one message.
+2. `get_connection_id`: `GetItem` (strongly consistent read) on the jobs table. Unknown job: `ValueError`. No `connectionId` (client never connected or already disconnected): warning, **message acknowledged, result dropped** — there is no other delivery path.
 3. For `status == PAINTED` (image ready): `generate_image_url` creates a presigned GET URL (1 hour) for `image_0.png` only (`imageUrl`). `result.json` and `result_vallejo.json` are not read or written. S3 `ClientError` while presigning: logged at stage `presign` and re-raised (SQS retry). The queue is a standard queue, so `PAINTED` can arrive twice or after `COMPLETED`; the client ignores such late messages.
 4. For `status == COMPLETED`:
    - `store_vallejo_result`: reads `painted_images/<jobId>/result.json` from `PAINT_BUCKET_NAME`, runs `find_vallejo_colors`, writes `painted_images/<jobId>/result_vallejo.json` (the original is left untouched, so redelivery is safe).
    - `generate_result_urls`: presigned GET URLs valid for 1 hour for `result_vallejo.json` (`resultUrl`) and `image_0.png` (`imageUrl`).
-   - Invalid result data (`ValueError`, e.g. bad hex, non-string `detail`, malformed palette): the client receives `{"jobId", "status": "FAILED", "message": "Result failed: ValueError"}` and the SQS message is acknowledged (a retry cannot fix bad data).
-   - S3 `ClientError`: re-raised so SQS retries or routes the message to the DLQ.
+   - Missing `result.json` or invalid result data (`ValueError`, e.g. bad hex, non-string `detail`, malformed palette): the client receives `{"jobId", "status": "FAILED", "message": "Result failed: ValueError"}` and the SQS message is acknowledged (a retry cannot fix bad data).
+   - Other S3 errors propagate for retry.
 5. For `FAILED`, the message is `{"jobId", "status"}` plus the optional failure `message` from the queue body, forwarded unchanged.
 6. `send_to_connection`: `post_to_connection` on the management endpoint. HTTP 410 (`GoneException`): returns false, logged, acknowledged. Other `ClientError`: re-raised.
 
-A missing environment variable raises `KeyError`, which propagates unchanged so the deployment problem stays visible.
+An uncaught error, including missing configuration, causes SQS to retry. After three unsuccessful receives SQS moves the message to the result DLQ. See [[SQS Queue Specification]].
 
 ## Vallejo colour matching
 
@@ -60,7 +60,7 @@ The queue URL is not an environment variable of this Lambda (it is the trigger).
 
 ## IAM and deployment
 
-The module README has an example policy: `sqs:ReceiveMessage/DeleteMessage/GetQueueAttributes` on the result queue, `dynamodb:GetItem`, `s3:GetObject` on `vallejo/*` of the static bucket, `s3:GetObject`/`PutObject` on `painted_images/*` of the paint bucket (the presigned URLs inherit the `GetObject` permission — without it they return 403), `execute-api:ManageConnections` on `<ws-api-id>/<stage>/POST/@connections/*`, CloudWatch Logs. Function name from `RESULT_FUNCTION_NAME`; deployed by `deploy_result_lambda.yml` ([[CI-CD]]).
+`PipelineStack` gives this Python 3.12 Lambda a 60 s timeout and grants access to consume the result queue, read the job and palette, list and read/write the painted image prefix, post to WebSocket connections and write logs. See [[CI-CD]].
 
 ## Testing
 

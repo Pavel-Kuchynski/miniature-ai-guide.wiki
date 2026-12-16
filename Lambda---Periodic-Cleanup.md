@@ -4,7 +4,7 @@
 
 ## Purpose (planned)
 
-A backstop for S3 expiry: on an EventBridge schedule, remove `uploads/<uuid>/` objects (written via [[Lambda - Presigned URL]]) that an S3 Lifecycle rule missed. The primary expiry mechanism would be the Lifecycle rule itself on the uploads bucket. An earlier design note put the uploads expiry at 24 hours; no bucket configuration is stored in this repository, so whether any rule is actually in place is Needs verification ([[S3 Bucket Specification]]).
+The planned cleanup Lambda would remove expired uploads missed by S3 Lifecycle. `FoundationStack` already configures one-day expiration on the uploads bucket. See [[S3 Bucket Specification]].
 
 Nothing in the code deletes uploaded images, painted images or result files today. Job items in DynamoDB carry a `ttl` attribute (creation time + 7 days, see [[Data Model]]) and are expected to expire through DynamoDB's native TTL, not through this Lambda.
 

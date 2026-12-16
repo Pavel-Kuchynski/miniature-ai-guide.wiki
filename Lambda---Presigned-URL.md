@@ -10,7 +10,7 @@ The project originally issued 4 URLs per call. Since the move to a single refere
 
 ## Trigger and contract
 
-API Gateway REST, `POST /upload-urls`, authorized with the Cognito ID token (see [[API Contract]]).
+API Gateway HTTP API, `POST /upload-urls`, authorized with the Cognito ID token (see [[API Contract]]).
 
 - `fileNames` / `contentTypes` (or the singular `fileName` / `contentType`) can come from the query string or the JSON body (including a base64-encoded body). **Body values override query values.** Values may be lists, comma-separated strings or scalars.
 - Only the **first** file name and content type are used; extra entries are ignored.
@@ -42,7 +42,7 @@ Structured JSON logs. `jobId` in the log context is read from the request (body 
 ## IAM and deployment
 
 - Needs `s3:PutObject` on `uploads/*` of the uploads bucket (a presigned URL inherits the signing role's permissions) plus CloudWatch Logs.
-- Per the module README: region `eu-central-1`, runtime Python 3.12, 128 MB, 10 s timeout, deployed manually through the console originally; function name comes from the `LAMBDA_UPLOAD_FUNCTION_NAME` repo variable in the deploy workflow (see [[CI-CD]]).
+- `ApiStack` deploys this function through [[CI-CD]] using Python 3.12, 256 MB and a 15 s Lambda timeout.
 - No server-side limit on file size or content type beyond what is signed into the URL; the frontend validates type and size (15 MB) client-side only.
 
 ## Testing

@@ -1,14 +1,14 @@
 # Lambda Functions
 
-Index of all Lambda functions in **Miniature AI Guide**. Each Lambda has its own page with implementation details; this page only tracks status, trigger and module path. Status below reflects the code in the main repo (`backend/<module>/`); a Lambda is "Implemented" when its handler and deploy workflow exist (see [[CI-CD]]). Infrastructure (function configuration, triggers, IAM) is not defined in the repo.
+The eight implemented functions use `PythonLambda` in `infra/constructs/python_lambda.py`. CDK packages them for Python 3.12, gives each 256 MB and lets CloudFormation generate the function names. The HTTP and WebSocket functions use the 15 s default timeout. `PipelineStack` sets 900 s for Paint and Bedrock and 60 s for Send Result. See [[CI-CD]].
 
 | Lambda | Module | Trigger | Status | Page |
 |---|---|---|---|---|
-| Presigned URL | `backend/lambda_upload` | API Gateway REST `POST /upload-urls` | **Implemented** | [[Lambda - Presigned URL]] |
-| Upload confirmation | `backend/upload-confirmation` | API Gateway REST `PUT /jobs` | **Implemented** | [[Lambda ‐ Upload Confirmation]] |
+| Presigned URL | `backend/lambda_upload` | API Gateway HTTP API `POST /upload-urls` | **Implemented** | [[Lambda - Presigned URL]] |
+| Upload confirmation | `backend/upload-confirmation` | API Gateway HTTP API `PUT /jobs` | **Implemented** | [[Lambda ‐ Upload Confirmation]] |
 | `$connect` route handler | `backend/open_connection` | API Gateway WebSocket `$connect` | **Implemented** | [[Lambda - WebSocket Connect]] |
 | `$disconnect` route handler | `backend/close_connection` | API Gateway WebSocket `$disconnect` | **Implemented** | [[Lambda - WebSocket Disconnect]] |
-| Start job | `backend/start_job` | API Gateway REST `POST /jobs/{jobId}/instruction` | **Implemented** | [[Lambda - Start Job]] |
+| Start job | `backend/start_job` | API Gateway HTTP API `POST /jobs/{jobId}/instruction` | **Implemented** | [[Lambda - Start Job]] |
 | Paint | `backend/paint` | SQS paint queue | **Implemented** | [[Lambda - Paint]] |
 | Bedrock generation | `backend/bedrock` | SQS guide-creation queue | **Implemented** | [[Lambda - Bedrock Generation]] |
 | Send result | `backend/result` | SQS result queue | **Implemented** | [[Lambda - Send Result]] |

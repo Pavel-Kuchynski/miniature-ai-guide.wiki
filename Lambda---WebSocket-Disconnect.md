@@ -10,11 +10,10 @@ Backs the API Gateway WebSocket API's `$disconnect` route. When a client disconn
 
 1. Read `requestContext.connectionId`. Missing or empty: 400 `{ "error": "InvalidRequest", "message": "connectionId is required" }`.
 2. `JOBS_TABLE_NAME` must be set, else 500 `{ "error": "ServerConfiguration", "message": "Failed to initialize handler" }`.
-3. `Query` the **`connectionId-index` global secondary index** (partition key `connectionId`) to find the job. No item, more than one item, or an item without `jobId`: 404 `{ "error": "NotFound", "message": "No active job found for this connection" }`. A DynamoDB `ClientError`: 500 `{ "error": "DatabaseError", "message": "Failed to query jobs table" }`.
-4. `UpdateItem` on the job: `REMOVE connectionId, connectedAt` with `ConditionExpression: attribute_exists(jobId)`. If the condition fails the handler returns **400** `{ "error": "NotFound", "message": "Job not found" }` (status and error name do not match each other); any other `ClientError`: 500 `{ "error": "DatabaseError", "message": "Failed to remove connection" }`.
-5. Success: 200 `{ "message": "Connection closed successfully" }`.
+3. Query `connectionId-index` for the job. No matching item returns 200. Multiple matches, a missing job key or a DynamoDB error return 500.
+4. Remove `connectionId` and `connectedAt` only if the stored connection still matches. A stale disconnect leaves a newer connection intact and returns 200. Other update errors return 500.
 
-Only `connectionId` and `connectedAt` are removed. `userId` and `email`, written at connect time by [[Lambda - WebSocket Connect]], stay on the item until it expires (TTL) — see [[Data Model]].
+The job retains the `userId` set by [[Lambda ‐ Upload Confirmation]]. See [[Data Model]].
 
 ## Why a GSI is needed
 
@@ -28,7 +27,7 @@ Only `connectionId` and `connectedAt` are removed. `userId` and `email`, written
 
 ## IAM and deployment
 
-`dynamodb:GetItem`, `dynamodb:UpdateItem` and `dynamodb:Query` on the jobs table **and on `<table-arn>/index/*`** (as in `docs/IAM-PERMISSIONS-AMD-ROLES.md`). The module README lists only `UpdateItem`, which is not enough for the `Query`. Per the README: region `eu-central-1`, Python 3.12, 128 MB, 10 s timeout. Deployed by `deploy_close_connection.yml` (function name from `CLOSE_CONNECTION_FUNCTION_NAME`; see [[CI-CD]]).
+`WebSocketApiStack` grants `dynamodb:Query` on `connectionId-index`, `dynamodb:UpdateItem` on the table and log writes. [[CI-CD]] deploys the Python 3.12 function with 256 MB and a 15 s timeout.
 
 ## Testing
 

@@ -8,7 +8,7 @@ Starts the generation pipeline for an uploaded job. It checks that the job is `U
 
 ## Trigger and contract
 
-API Gateway REST, `POST /jobs/{jobId}/instruction`, Cognito-authorized. `jobId` comes from `pathParameters` only. Optional JSON body:
+API Gateway HTTP API, `POST /jobs/{jobId}/instruction`, Cognito-authorized. `jobId` comes from `pathParameters` only. Optional JSON body:
 
 ```json
 { "instruction": "Paint the cloak red" }
@@ -19,20 +19,21 @@ An absent body, absent `instruction`, or blank `instruction` stores nothing; oth
 | Status | Body | When |
 |---|---|---|
 | 200 | `{ "jobId", "jobStatus": "IN_PROGRESS" }` | Job started and paint message sent |
-| 400 | `{ "error": "InvalidRequest", "message": ... }` | `jobId is required`; `Request body must be valid JSON`; `Request body must be a JSON object`; `instruction must be a string` |
-| 404 | `{ "error": "NotFound", "message": "jobId does not exist" }` | No item for `jobId` |
+| 400 | `{ "error": "InvalidRequest", "message": ... }` | `jobId is required`, `jobId must be a canonical UUID`, `Request body must be valid JSON`; `Request body must be a JSON object`; `instruction must be a string` |
+| 401 | `Unauthorized` | Missing caller identity |
+| 404 | `NotFound` | Missing job or owner mismatch |
 | 409 | `{ "error": "Conflict", "message": "jobId is already in progress or completed" }` | Status is not `UPLOADED`, or a concurrent request started the job between the read and the conditional write (no second SQS message is sent) |
 | 422 | `{ "error": "InvalidImageCount", "message": "Exactly 1 image is required for jobId <id>", "imageCount": N }` | Not exactly one image under `uploads/<jobId>/` |
 | 500 | `{ "error": "InternalError", "message": <fixed text> }` | `Failed to check job status.`, `Failed to list uploaded images.`, `Failed to record job.`, `Failed to trigger guide creation.`, or a "Server misconfiguration: missing ..." text. Messages never include exception text. |
 
-Responses have only `Content-Type: application/json` (no CORS headers; Needs verification against the API Gateway CORS setup).
+`ApiStack` configures HTTP API CORS for local development and the CloudFront origin.
 
 ## Flow
 
-1. `parse_job_id`, `parse_instruction` (400 on failure).
-2. `get_job_status`: `GetItem` with `ConsistentRead`. Missing item: 404. Status other than `UPLOADED`: 409.
+1. Read the caller’s identity, validate `jobId` as a canonical UUID and parse the optional instruction.
+2. `get_owned_job_status` reads the item consistently. Missing or unowned jobs return 404. A status other than `UPLOADED` returns 409.
 3. `list_uploaded_images`: paginated `ListObjectsV2` under `uploads/<jobId>/`, skipping zero-byte objects. Count must equal `EXPECTED_IMAGE_COUNT = 1` (the paint Lambda sends exactly one image to the model to keep cost down), else 422.
-4. `update_job_item`: `UpdateItem` setting `jobStatus = IN_PROGRESS`, `updatedAt` (+ `instruction`), conditional on `jobStatus = UPLOADED`. `ConditionalCheckFailedException`: 409.
+4. `update_job_item`: `UpdateItem` setting `jobStatus = IN_PROGRESS`, `updatedAt` (+ `instruction`), conditional on `jobStatus = UPLOADED` and ownership. `ConditionalCheckFailedException`: 409.
 5. `trigger_guide_creation`: `SendMessage` to `PAINT_QUEUE_URL`, body `{"jobId": "<uuid>"}` — only the id is sent; the consumer reads everything else from DynamoDB and S3.
 6. **If the SQS send fails** (or `PAINT_QUEUE_URL` is unset), the handler reverts the job to `UPLOADED` (`revert_job_item`, conditional on `IN_PROGRESS`, and removes the `instruction` this request stored) so the client can retry instead of getting 409 forever, then returns 500. If the revert itself fails it is only logged (`revert_status_error`) and the job stays `IN_PROGRESS`.
 
@@ -50,7 +51,7 @@ All required, read at call time; a missing one is logged and returns a 500.
 
 ## IAM and deployment
 
-`dynamodb:GetItem` and `dynamodb:UpdateItem` on the jobs table, `s3:ListBucket` on the uploads bucket, `sqs:SendMessage` on the paint queue, CloudWatch Logs. (`docs/IAM-PERMISSIONS-AMD-ROLES.md` in the main repo additionally lists `PutItem` and calls the queue "bedrock-generate"; the code needs neither.) Function name per the module README: `start-job`; deployed by `deploy_start_job.yml` (see [[CI-CD]]).
+`ApiStack` grants read and update access to the jobs table, listing under the uploads prefix, sending to the paint queue and writing logs. [[CI-CD]] deploys the Python 3.12 function with 256 MB and a 15 s timeout.
 
 ## Known gaps
 

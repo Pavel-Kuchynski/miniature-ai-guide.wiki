@@ -1,10 +1,10 @@
 # Data Model
 
-This page documents the DynamoDB table behind **Miniature AI Guide** as the code uses it today: attributes, `jobStatus` values and transitions, access patterns and the secondary index. It was rewritten from the code in `backend/*/handler.py`; the table itself is not defined in the repo (no IaC), so table settings such as billing mode and whether TTL is switched on are Needs verification.
+`FoundationStack` defines the jobs table and its `connectionId-index` global secondary index in `infra/foundation_stack.py`.
 
 ## 1. Overview
 
-One item = one job. The job ID is the UUID that [[Lambda - Presigned URL]] generates for the `uploads/<uuid>/` prefix; the same string is the S3 prefix, the DynamoDB key, the `jobId` in SQS messages and WebSocket messages, and in log lines. There is a single table (the name comes from `JOBS_TABLE_NAME`; the module READMEs use `miniature-ai-jobs` as an example and `docs/IAM-PERMISSIONS-AMD-ROLES.md` calls it `MiniatureGuideJobs`) with one entity type. State is decentralized: each Lambda writes the status transitions it owns, and every transition after creation is a **conditional write** on the previous status.
+Each job has one item. The UUID from [[Lambda - Presigned URL]] identifies the upload prefix and travels as `jobId` through DynamoDB, SQS, WebSocket messages and logs. CDK supplies the table name as `JOBS_TABLE_NAME`.
 
 ## 2. Table
 
@@ -28,8 +28,7 @@ One item = one job. The job ID is the UUID that [[Lambda - Presigned URL]] gener
 | `instruction` | S | [[Lambda - Start Job]] | Optional trimmed user text; removed again if Start Job reverts the job |
 | `connectionId` | S | [[Lambda - WebSocket Connect]] (sets), [[Lambda - WebSocket Disconnect]] (removes) | Current API Gateway WebSocket connection. Absent, not empty, when none |
 | `connectedAt` | N | WebSocket Connect (sets), WebSocket Disconnect (removes) | Epoch seconds |
-| `userId` | S | WebSocket Connect | Cognito `sub`. **Not removed** on disconnect |
-| `email` | S | WebSocket Connect | Cognito `email` claim or empty string. **Not removed** on disconnect |
+| `userId` | S | Upload Confirmation | The owner’s Cognito `sub`, retained on disconnect. |
 
 No code writes `pdfUrl`, `errorMessage` or a `SUCCEEDED` status; those belonged to the earlier PDF-centred design. The reason for a failure is carried in the SQS/WebSocket message (`message`), not stored on the item.
 
@@ -45,10 +44,11 @@ No code writes `pdfUrl`, `errorMessage` or a `SUCCEEDED` status; those belonged 
 | Transition | Writer | Condition expression |
 |---|---|---|
 | (none) → `UPLOADED` | [[Lambda ‐ Upload Confirmation]] | `attribute_not_exists(jobId)` |
-| `UPLOADED` → `IN_PROGRESS` | [[Lambda - Start Job]] | `jobStatus = UPLOADED`; also sets `instruction` when given |
+| `UPLOADED` → `IN_PROGRESS` | [[Lambda - Start Job]] | `jobStatus = UPLOADED` and caller owns the job. also sets `instruction` when given |
 | `IN_PROGRESS` → `UPLOADED` | Start Job (revert after a failed SQS send) | `jobStatus = IN_PROGRESS`; removes `instruction` if this request stored it |
 | `IN_PROGRESS` → `PAINTED` or `FAILED` | [[Lambda - Paint]] | `jobStatus = IN_PROGRESS` |
 | `PAINTED` → `COMPLETED` or `FAILED` | [[Lambda - Bedrock Generation]] | `jobStatus = PAINTED` |
+| `PAINTED` → `FAILED` | [[Lambda - Paint]] on a permanent guide-creation send error | `jobStatus = PAINTED` |
 
 [[Lambda - Send Result]] never writes the table. Each module keeps its own `job_status.py` listing only the statuses it handles (`start_job`: `UPLOADED`, `IN_PROGRESS`; `paint`: `IN_PROGRESS`, `PAINTED`, `FAILED`; `bedrock`: `PAINTED`, `COMPLETED`, `FAILED`; `result`: `PAINTED`, `COMPLETED`, `FAILED` — the values it receives in queue messages). The `paint` Lambda raises `ValueError` if it reads a status outside its own enum.
 
@@ -63,20 +63,20 @@ Every access is a key-based `GetItem`/`PutItem`/`UpdateItem`; the only `Query` i
 | Component | Operation | Details |
 |---|---|---|
 | [[Lambda ‐ Upload Confirmation]] | `PutItem`, then `GetItem` on conflict | Conditional on `attribute_not_exists(jobId)`; the fallback read is consistent |
-| [[Lambda - WebSocket Connect]] | `GetItem`, `UpdateItem` | Existence check (eventually consistent), then `SET connectionId, connectedAt, userId, email` with **no** condition expression |
+| [[Lambda - WebSocket Connect]] | `UpdateItem` | Requires an existing job owned by the caller. |
 | [[Lambda - Start Job]] | `GetItem` (consistent), `UpdateItem` ×1–2 | Status check; conditional move to `IN_PROGRESS`; conditional revert |
 | [[Lambda - Paint]] | `GetItem` (consistent), `UpdateItem` | Reads `jobStatus` and `instruction`; conditional write of `PAINTED`/`FAILED` |
 | [[Lambda - Bedrock Generation]] | `GetItem` (consistent), `UpdateItem` | Conditional write of `COMPLETED`/`FAILED` |
-| [[Lambda - Send Result]] | `GetItem` | Reads `connectionId` only (eventually consistent) |
-| [[Lambda - WebSocket Disconnect]] | `Query` on `connectionId-index`, `UpdateItem` | `REMOVE connectionId, connectedAt` with `attribute_exists(jobId)` |
+| [[Lambda - Send Result]] | `GetItem` | Reads `connectionId` only (strongly consistent) |
+| [[Lambda - WebSocket Disconnect]] | `Query` on `connectionId-index`, `UpdateItem` | `REMOVE connectionId, connectedAt` with a matching `connectionId` |
 
 ## 4. TTL
 
-`ttl` is written once at creation as `now + 7 days`. A 7-day window comfortably outlives the pipeline's runtime; whether DynamoDB TTL is enabled on that attribute is a table setting outside the repo (Needs verification). Nothing in the code depends on the item disappearing.
+Upload Confirmation sets `ttl` to the creation time plus seven days. `FoundationStack` enables DynamoDB TTL on that attribute.
 
 ## 5. Capacity
 
-Not defined in the repo. The access pattern (single-item operations, spiky low volume) fits on-demand billing, which earlier design notes stated as the intent — Needs verification against the real table.
+`FoundationStack` uses on-demand billing and enables point-in-time recovery.
 
 ## 6. Related Pages
 

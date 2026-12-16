@@ -1,20 +1,20 @@
 # SQS Queue Specification
 
-Reference for the SQS queues that connect the pipeline stages, rebuilt from the producer and consumer code. The queues themselves (names, type, visibility timeout, DLQs, event source mappings) are defined in infrastructure outside the repo, so those settings are Needs verification; this page records what the code *requires* of them. See [[Lambdas]] for the Lambda index and [[Data Model]] for the DynamoDB side.
+[FoundationStack](https://github.com/Pavel-Kuchynski/miniature-ai-guide/blob/main/infra/foundation_stack.py) creates three standard queues and one dead-letter queue (DLQ) for each. [PipelineStack](https://github.com/Pavel-Kuchynski/miniature-ai-guide/blob/main/infra/pipeline_stack.py) connects each source queue to its consumer. See [[Lambdas]] and [[Data Model]].
 
 ## 1. Overview
 
-The earlier design had `bedrock_generate`, `pdf_generate` and `result` queues. Three queues exist in the implemented pipeline, and none is called `bedrock_generate` or `pdf_generate`:
+Only producers need queue URLs. Consumer Lambda functions receive one SQS record per invocation.
 
 | Queue (role) | Producer(s) | Consumer | Message body |
 |---|---|---|---|
 | **Paint queue** | [[Lambda - Start Job]] (`PAINT_QUEUE_URL`) | [[Lambda - Paint]] | `{"jobId": "<uuid>"}` |
 | **Guide-creation queue** | [[Lambda - Paint]] (`GUIDE_CREATION_QUEUE_URL`) | [[Lambda - Bedrock Generation]] | `{"jobId": "<uuid>"}` |
-| **Result queue** | [[Lambda - Paint]] when the image is ready (`PAINTED`) and on failure, and [[Lambda - Bedrock Generation]] on success (both `RESULT_QUEUE_URL`) | [[Lambda - Send Result]] | `{"jobId", "status", "message"?}` |
+| **Result queue** | [[Lambda - Paint]] sends `PAINTED` or `FAILED`. [[Lambda - Bedrock Generation]] sends `COMPLETED` or `FAILED`. Both use `RESULT_QUEUE_URL`. | [[Lambda - Send Result]] | `jobId`, `status`, optional `message` |
 
-The actual queue names are not in the repo, and repo docs use different labels for the same queues (the Bedrock README calls its trigger "the paint queue"; `docs/IAM-PERMISSIONS-AMD-ROLES.md` calls the one Start Job sends to the "bedrock-generate queue"). By the code, Start Job sends to the queue named by its `PAINT_QUEUE_URL`, and the Bedrock Lambda consumes the queue the Paint Lambda names in `GUIDE_CREATION_QUEUE_URL`.
+For a stage prefix of `<prefix>`, the source queues are `<prefix>-paint`, `<prefix>-guide-creation` and `<prefix>-result`. Each DLQ adds the suffix `-dlq`.
 
-Producers write **DynamoDB first** and send the next message after, with one exception: [[Lambda - Bedrock Generation]] sends the `COMPLETED` result message *before* it writes `COMPLETED` (deliberately, per its README). The queues carry hand-offs and client notifications; DynamoDB status is the record of truth ([[Data Model]]).
+DynamoDB records job status. Bedrock sends `COMPLETED` before updating the job so a failed send can be retried.
 
 ## 2. Message formats
 
@@ -42,29 +42,37 @@ Result queue, on a paint failure:
 { "jobId": "<uuid>", "status": "FAILED", "message": "Painting failed: <ExceptionClassName>" }
 ```
 
-All consumers parse `Records[0].body` as JSON. `jobId` must be a non-blank string; the result consumer additionally requires a non-blank string `status` and treats a non-string or blank `message` as absent. Unparseable messages raise `ValueError`.
+Result queue, on a Bedrock processing failure
 
-## 3. Requirements the code puts on the queues
+```json
+{ "jobId": "<uuid>", "status": "FAILED", "message": "Guide generation failed: <ExceptionClassName>" }
+```
 
-| Topic | Requirement |
+Consumers parse `Records[0].body` as JSON. Each message requires a non-blank `jobId`. Send Result accepts `PAINTED`, `COMPLETED` or `FAILED`.
+
+## 3. Queue configuration
+
+| Setting | CDK configuration |
 |---|---|
-| Batch size | **1** for all three event source mappings. Every consumer reads only `Records[0]`; extra records in a batch would be acknowledged without being processed |
-| Dead-letter queue | Paint, Bedrock and Send Result raise `ValueError` for an unparseable message, an unknown job, or (paint, bedrock) a job in the wrong status, and rely on SQS redelivery/DLQ routing for these; a DLQ with a redrive policy is therefore expected on each queue (Needs verification) |
-| Visibility timeout | Must exceed the consumer Lambda's timeout. Paint's worst case for one OpenAI call is about 6 minutes plus backoff; Bedrock's is about 600 s plus overhead (README: Lambda timeout ≥ 660 s, ≤ 900 s) |
-| Message size | Bodies are a few dozen bytes; no concern |
-| Ordering and duplicates | Standard queues are sufficient: every status write is conditional on the previous status, so a redelivered paint or Bedrock message fails the condition or the status check instead of re-running the stage. A duplicate result message only re-sends the WebSocket message and rewrites the same `result_vallejo.json`. The result queue carries two messages per job (`PAINTED`, then `COMPLETED`) with no ordering guarantee, so `PAINTED` can arrive after `COMPLETED` or twice (also after a redelivery of the paint message); the frontend ignores a late or duplicate `PAINTED` |
+| Batch size | One message per invocation |
+| Visibility timeout | 1800 s for all three queues. Paint and Bedrock time out at 900 s, Send Result at 60 s. |
+| Redrive policy | Each source queue has `maxReceiveCount = 3`. After three unsuccessful receives, SQS moves the message to that queue's DLQ. |
+| DLQ retention | 14 days |
+| Ordering | Standard queues can deliver duplicates or reorder messages. The frontend ignores duplicate or late `PAINTED` messages. |
 
-## 4. Failure behavior to know about
+## 4. Failure handling
 
-- [[Lambda - Paint]] and [[Lambda - Bedrock Generation]] **consume the message** (return without raising) when processing fails after the job was validated; they set `FAILED` and do not rely on redelivery. Only malformed input and wrong job state reach the DLQ.
-- Paint sends the `FAILED` message to the result queue after writing `FAILED`; **Bedrock does not** — a Bedrock failure never reaches the client.
-- If Paint's guide-creation send fails, or Bedrock's result send fails, the error is logged and the message is consumed: the job stays `PAINTED` (paint case) or `PAINTED` without `COMPLETED` (bedrock case) and the client gets nothing.
+A normal return acknowledges the message, including when the handler reports a failed job. An uncaught exception leaves the message available for retry after the visibility timeout. This applies to malformed messages, unknown jobs and transient AWS failures.
+
+- Paint and Bedrock attempt to mark processing failures as `FAILED` and notify the result queue. If that notification fails, they log the error and return normally.
+- Paint retries transient guide-creation sends through SQS redelivery. A missing queue or access denial causes Paint to report a failed job instead.
+- Bedrock raises on a failed completion notification or status write. On redelivery, it reuses an existing `result.json`. A completed job only needs the notification resent.
 - Paint's `PAINTED` (image ready) message is **best-effort**: a failed send (or a missing `RESULT_QUEUE_URL`) is logged at `notify_image_ready_error` and swallowed, never retried, because a retry would re-send the guide-creation message. The pipeline continues and the client gets the image with the final `COMPLETED` message. It is sent only after the guide-creation message succeeded, never when painting fails.
 - [[Lambda - Start Job]] reverts the job to `UPLOADED` when its own send to the paint queue fails, so the client can retry.
 
 ## 5. Observability
 
-No alarms are defined in the repo. Queue depth and `ApproximateAgeOfOldestMessage` on the three queues and DLQ depth are the system-wide signals for a stuck pipeline (there is no Step Functions history); each Lambda logs structured JSON with `jobId` and `stage` to CloudWatch.
+`MonitoringStack` creates CloudWatch alarms for visible messages on each DLQ, age of the oldest paint message, and errors and throttles on each pipeline Lambda. The alarms have no notification actions. Use `jobId` and `stage` in the Lambda logs to trace a job.
 
 ## 6. Related Pages
 

@@ -1,6 +1,6 @@
 # Lambda: WebSocket `$connect` Route Handler (`backend/open_connection`)
 
-**Status: Implemented.** Entry point `handler.lambda_handler`. See [[Lambdas]] for the index. The module `README.md` has the full event payload and JWT-validation detail; this page summarizes it and corrects points where the README and the code differ.
+**Implemented.** The entry point is `handler.lambda_handler`. See [[Lambdas]] and the [module README](https://github.com/Pavel-Kuchynski/miniature-ai-guide/blob/main/backend/open_connection/README.md).
 
 ## Purpose
 
@@ -10,7 +10,7 @@ There is no separate Lambda authorizer: authentication happens inside this handl
 
 ## Input
 
-The browser connects to `wss://<api-id>.execute-api.<region>.amazonaws.com/<stage>?jobId=<jobId>&token=<Cognito ID token>` (see [[API Contract]]). The handler reads `queryStringParameters.jobId`, `queryStringParameters.token` and `requestContext.connectionId`.
+The browser opens `<VITE_WS_BASE_URL>?jobId=<jobId>&token=<ID token>&accessToken=<access token>` using both tokens from one Cognito session. API Gateway supplies `requestContext.connectionId`. See [[API Contract]].
 
 ## Flow and responses
 
@@ -20,15 +20,13 @@ Checks run in this order; the first failure is returned:
 |---|---|---|
 | 1 | `jobId` present and non-blank | 400 `{ "error": "InvalidRequest", "message": "jobId is required" }` |
 | 2 | `connectionId` present and non-blank | 400 `{ "error": "InvalidRequest", "message": "Connection ID is required" }` |
-| 3 | JWT valid (see below) | 401 `{ "error": "Unauthorized", "message": "Invalid or missing JWT token" }` |
-| 4 | `JOBS_TABLE_NAME` set | 500 `{ "error": "ServerConfiguration", "message": "Failed to initialize handler" }` |
-| 5 | `GetItem` on the jobs table succeeds | 500 `{ "error": "DatabaseError", "message": "Failed to query JOBS table" }` on `ClientError` |
-| 6 | Item exists | 404 `{ "error": "NotFound", "message": "jobId does not exist" }` |
-| 7 | `UpdateItem` stores the connection | 500 `{ "error": "DatabaseError", "message": "Failed to store connection" }` on `ClientError`; otherwise 200 `{ "message": "Connection established successfully" }` |
+| 3 | Required settings present | 500 on missing or blank configuration |
+| 4 | Verify Cognito ID token | 401 on invalid credentials, 503 if the signing keys cannot be fetched |
+| 5 | Attach the connection with one conditional `UpdateItem` | 200 on success, 404 on a failed condition, 500 on a database error |
 
-**JWT validation** (`python-jose`): the signing key is looked up by the token's `kid` in the user pool's public JWKS (`https://cognito-idp.<COGNITO_REGION>.amazonaws.com/<COGNITO_USER_POOL_ID>/.well-known/jwks.json`, fetched with a 5 s timeout and cached in memory for 1 hour); RS256 signature; `iss` must equal the user pool issuer; `token_use` must be `id`; `exp` must be in the future; `sub` must be non-empty. Audience and `at_hash` are deliberately **not** verified. A missing `COGNITO_REGION` or `COGNITO_USER_POOL_ID` is also reported as 401 (not 500).
+The handler validates the RS256 signature, issuer, audience, expiry, `token_use` and `sub`. If the ID token contains `at_hash`, the accompanying access token must match. The JWKS request has a 5 s timeout.
 
-**What is written** (`UpdateItem`, no `ConditionExpression`): `connectionId`, `connectedAt` (epoch seconds), `userId` (the `sub` claim), `email` (claim or empty string). Because the existence check (step 5) and the write (step 7) are separate calls and the write is unconditional, a job item deleted in between (for example by TTL expiry) would be recreated as a partial item. A WebSocket connection is expected to be opened only after [[Lambda ‐ Upload Confirmation]] has succeeded; the frontend does exactly that.
+The update sets `connectionId` and `connectedAt` only if `attribute_exists(jobId) AND userId = :userId`. The owner's Cognito `sub` comes from [[Lambda ‐ Upload Confirmation]]. Missing jobs and ownership mismatches return the same 404.
 
 ## Environment variables
 
@@ -36,13 +34,12 @@ Checks run in this order; the first failure is returned:
 |---|---|---|
 | `COGNITO_REGION` | yes | Region of the Cognito user pool |
 | `COGNITO_USER_POOL_ID` | yes | User pool ID (not the app client ID) |
+| `COGNITO_CLIENT_ID` | yes | Expected ID token audience |
 | `JOBS_TABLE_NAME` | yes | DynamoDB jobs table ([[Data Model]]) |
-
-The module README also lists `COGNITO_CLIENT_ID` as required; the handler never reads it (audience is not validated), so it has no effect. `AWS_REGION` is supplied by the Lambda runtime.
 
 ## IAM and deployment
 
-`dynamodb:GetItem` and `dynamodb:UpdateItem` on the jobs table plus CloudWatch Logs (see `docs/IAM-PERMISSIONS-AMD-ROLES.md`). Dependencies: `boto3`, `python-jose[cryptography]`, `requests`; the deploy workflow installs them with plain `pip install -t` on the Ubuntu runner (unlike [[Lambda - Paint]], which pins the Lambda platform and Python version). Function name from `OPEN_CONNECTION_FUNCTION_NAME`. **The workflow's `paths` filter points at `backend/lambda_open_connection/**`, which does not exist** (the module is `backend/open_connection/`), so pushes to the module do not trigger a deploy — see [[CI-CD]].
+`WebSocketApiStack` grants `dynamodb:UpdateItem` on the jobs table and log writes. [[CI-CD]] deploys the Python 3.12 function with 256 MB and a 15 s Lambda timeout.
 
 ## Testing
 
@@ -53,7 +50,7 @@ From `backend/open_connection/`: `pip install -r requirements.txt`, then `python
 - [[Lambda - WebSocket Disconnect]] — the complementary cleanup route
 - [[Lambda - Send Result]] — reads `connectionId` to push the result
 - [[Lambda ‐ Upload Confirmation]] — creates the job item that must exist before connecting
-- [[Data Model]] — attributes written here (`connectionId`, `connectedAt`, `userId`, `email`)
+- [[Data Model]] — connection attributes (`connectionId`, `connectedAt`)
 - [[API Contract]] — connect URL and message shapes
 - [[Lambdas]] — Lambda index
 - [[High Level Design]] — architecture

@@ -7,7 +7,7 @@ Documentation for this project is kept here in the wiki instead of Confluence �
 ## Architecture (as built)
 
 ```
-Frontend (S3 static hosting, Cognito Hosted UI login)
+Frontend (CloudFront, private S3 bucket, Cognito Hosted UI login)
   │
   ├─ POST /upload-urls               → Lambda: Presigned URL        1 presigned S3 PUT URL (uploads/<jobId>/)
   ├─ browser PUT                     → S3 uploads bucket
@@ -17,10 +17,10 @@ Frontend (S3 static hosting, Cognito Hosted UI login)
                                            │
                                            ▼  paint queue  {jobId}
                                       Lambda: Paint                 OpenAI paints the image → PAINTED
-                                           │                        (failure: FAILED + message to result queue)
+                                           │                        (PAINTED or FAILED message to result queue)
                                            ▼  guide-creation queue  {jobId}
                                       Lambda: Bedrock Generation    Bedrock extracts colour list → COMPLETED
-                                           │                        (writes result.json, sends COMPLETED)
+                                           │                        (COMPLETED or FAILED message to result queue)
                                            ▼  result queue  {jobId, status}
                                       Lambda: Send Result           Vallejo matching, presigned URLs,
                                                                     pushes result over WebSocket
@@ -31,7 +31,7 @@ Job state lives in one DynamoDB table (`UPLOADED` → `IN_PROGRESS` → `PAINTED
 
 ## Current status
 
-All Lambdas in the table below except PDF Generation and Periodic Cleanup are implemented in the main repo (`backend/<module>/`) and have a deploy workflow (see [[CI-CD]]). The previous design (Step Functions orchestration, 4 reference images, a PDF painting guide as the deliverable, `pdf_generate` queue) is **not** what the code does today: the pipeline takes **one** image and delivers a painted image plus a Vallejo colour list. PDF generation and the periodic S3 cleanup remain planned, with no code. Infrastructure (API Gateway, Cognito, S3, DynamoDB, SQS, Secrets Manager) is not defined in the repository.
+The eight implemented Lambdas live under `backend/`. The Python CDK app in `infra/` defines them and their triggers, roles, storage, APIs, CloudFront distribution and alarms. Cognito and the OpenAI secret are configured separately. PDF generation and periodic S3 cleanup remain planned.
 
 ## Pages
 
@@ -42,7 +42,7 @@ All Lambdas in the table below except PDF Generation and Periodic Cleanup are im
 - [[SQS Queue Specification]] — the three queues, message shapes, producers and consumers
 - [[Lambdas]] — Lambda index with one page per Lambda
 - [[Frontend]] — the Vite web app: flow, environment variables, modules
-- [[CI-CD]] — GitHub Actions workflows (PR tests, per-Lambda deploy, frontend deploy)
+- [[CI-CD]] — pull request checks and the CDK deploy workflow
 
 ### Lambda pages
 
